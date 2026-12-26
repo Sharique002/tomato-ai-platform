@@ -5,7 +5,7 @@ import {
   type RefundResolution,
   type RefundResolveRequest
 } from "@tomato-ai/contracts";
-import { REFERENCE_CLOCK_ISO, type OrderRecord, type RefundPolicy } from "./fixtures";
+import type { OrderRecord, RefundPolicy } from "./fixtures";
 import type { TomatoGatewayClient } from "./gateway-client";
 import type { GatewayCallAudit, RefundAuditTicket, RefundWorkflowStore } from "./store";
 import {
@@ -84,7 +84,7 @@ export async function runRefundResolutionWorkflow(params: {
   request: RefundResolveRequest;
   nowIso?: string;
 }): Promise<RefundAgentRunResult> {
-  const nowIso = params.nowIso ?? REFERENCE_CLOCK_ISO;
+  const nowIso = params.nowIso ?? new Date().toISOString();
   const ticketId = `TKT-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
   const workflowSteps: string[] = ["receive_request"];
 
@@ -235,10 +235,13 @@ export async function runRefundResolutionWorkflow(params: {
   });
   workflowSteps.push("validate_resolution");
 
-  // Step 8: Create idempotent simulated refund draft ONLY when eligible & recommended (never auto-approved)
+  // Step 8: Create idempotent simulated refund draft ONLY when eligible & non-zero for monetary refunds
   let draft: RefundDraft | null = null;
   let duplicateDraft = false;
-  if (decision.create_draft && order) {
+  const isMonetaryRefund =
+    decision.resolution === "refund_recommended" ||
+    decision.resolution === "partial_refund_recommended";
+  if (decision.create_draft && order && (!isMonetaryRefund || calculation.amount_paise > 0)) {
     const idempotencyKey =
       params.request.idempotency_key?.trim() ||
       `${order.order_id}:${decision.resolution}:${calculation.amount_paise}`;

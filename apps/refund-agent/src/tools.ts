@@ -8,11 +8,91 @@ import {
   FIXTURE_ORDERS,
   HIGH_VALUE_THRESHOLD_PAISE,
   REFUND_POLICIES,
-  REFERENCE_CLOCK_ISO,
+  type OrderItem,
   type OrderRecord,
   type RefundPolicy
 } from "./fixtures";
 import type { RefundWorkflowStore } from "./store";
+
+export type ItemSelectionValidationResult =
+  | {
+      readonly ok: true;
+      readonly selectedItems: readonly OrderItem[];
+      readonly partial: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "empty_item_selection"
+        | "duplicate_item_id"
+        | "unknown_item_id";
+      readonly reason: string;
+    };
+
+/**
+ * Deterministically validates caller-supplied `requested_item_ids` against the
+ * authoritative order record. Rejects empty arrays, duplicates, and unknown IDs
+ * so partial/full status and integer-paise totals are derived solely from valid items.
+ */
+export function validateRequestedItemIds(
+  order: OrderRecord,
+  requestedItemIds: readonly string[] | undefined
+): ItemSelectionValidationResult {
+  if (requestedItemIds === undefined) {
+    return { ok: true, selectedItems: order.items, partial: false };
+  }
+  if (requestedItemIds.length === 0) {
+    return {
+      ok: false,
+      code: "empty_item_selection",
+      reason: "Item selection cannot be empty. Provide one or more valid item IDs or omit requested_item_ids for a full-order refund."
+    };
+  }
+
+  const orderItemsById = new Map<string, OrderItem>();
+  for (const item of order.items) {
+    orderItemsById.set(item.item_id.toUpperCase(), item);
+  }
+
+  const seen = new Set<string>();
+  const duplicates: string[] = [];
+  const unknown: string[] = [];
+  const selectedItems: OrderItem[] = [];
+
+  for (const rawId of requestedItemIds) {
+    const normalized = rawId.trim().toUpperCase();
+    if (normalized.length === 0 || !orderItemsById.has(normalized)) {
+      unknown.push(rawId);
+      continue;
+    }
+    if (seen.has(normalized)) {
+      duplicates.push(rawId);
+      continue;
+    }
+    seen.add(normalized);
+    selectedItems.push(orderItemsById.get(normalized)!);
+  }
+
+  if (unknown.length > 0) {
+    return {
+      ok: false,
+      code: "unknown_item_id",
+      reason: `Unknown item ID(s) for order ${order.order_id}: ${unknown.join(", ")}.`
+    };
+  }
+  if (duplicates.length > 0) {
+    return {
+      ok: false,
+      code: "duplicate_item_id",
+      reason: `Duplicate item ID(s) are not allowed: ${duplicates.join(", ")}.`
+    };
+  }
+  return {
+    ok: true,
+    selectedItems,
+    partial: selectedItems.length < order.items.length
+  };
+}
 
 export interface EligibilityDecision {
   readonly eligibility: RefundEligibilityStatus;
@@ -131,7 +211,7 @@ export function check_refund_eligibility(params: {
 }): EligibilityDecision {
   const { order, policy, issueType, evidenceProvided, preferReplacement, promptInjectionDetected } =
     params;
-  const nowMs = Date.parse(params.nowIso ?? REFERENCE_CLOCK_ISO);
+  const nowMs = Date.parse(params.nowIso ?? new Date().toISOString());
 
   if (!order) {
     return {
@@ -250,7 +330,23 @@ export function check_refund_eligibility(params: {
     };
   }
 
-  const hasReplacementStock = order.items.every((item) => item.replacement_stock >= item.quantity);
+  const itemValidation = validateRequestedItemIds(order, params.requestedItemIds);
+  if (!itemValidation.ok) {
+    return {
+      eligibility: "insufficient_evidence",
+      resolution: "information_required",
+      policy_reference: policy.policy_id,
+      reason: itemValidation.reason,
+      requires_human_approval: false,
+      create_draft: false,
+      next_action: `Submit a valid item selection for order ${order.order_id} (${order.items.map((i) => i.item_id).join(", ")}).`
+    };
+  }
+
+  const isPartial = itemValidation.partial;
+  const hasReplacementStock = itemValidation.selectedItems.every(
+    (item) => item.replacement_stock >= item.quantity
+  );
   if (preferReplacement && policy.allows_replacement && hasReplacementStock) {
     return {
       eligibility: "eligible",
@@ -262,10 +358,6 @@ export function check_refund_eligibility(params: {
       next_action: "Await human approval to issue simulated replacement draft."
     };
   }
-
-  const isPartial =
-    Boolean(params.requestedItemIds && params.requestedItemIds.length > 0) &&
-    params.requestedItemIds!.length < order.items.length;
 
   return {
     eligibility: isPartial ? "partially_eligible" : "eligible",
@@ -301,12 +393,8 @@ export function calculate_refund_amount(params: {
     };
   }
 
-  const selectedItems =
-    requestedItemIds && requestedItemIds.length > 0
-      ? order.items.filter((item) => requestedItemIds.includes(item.item_id))
-      : order.items;
-
-  if (selectedItems.length === 0) {
+  const validation = validateRequestedItemIds(order, requestedItemIds);
+  if (!validation.ok || validation.selectedItems.length === 0) {
     return {
       amount_paise: 0,
       refund_amount: 0,
@@ -316,11 +404,11 @@ export function calculate_refund_amount(params: {
     };
   }
 
-  const itemsTotalPaise = selectedItems.reduce(
+  const itemsTotalPaise = validation.selectedItems.reduce(
     (sum, item) => sum + item.unit_price_paise * item.quantity,
     0
   );
-  const partial = selectedItems.length < order.items.length;
+  const partial = validation.partial;
   const totalPaise = partial ? itemsTotalPaise : itemsTotalPaise + order.shipping_paise;
 
   return {
@@ -328,7 +416,7 @@ export function calculate_refund_amount(params: {
     refund_amount: Number((totalPaise / 100).toFixed(2)),
     currency: "INR",
     partial,
-    itemized: selectedItems.map((item) => ({
+    itemized: validation.selectedItems.map((item) => ({
       item_id: item.item_id,
       name: item.name,
       amount_inr: Number(((item.unit_price_paise * item.quantity) / 100).toFixed(2))
@@ -339,6 +427,7 @@ export function calculate_refund_amount(params: {
 /**
  * Tool 5: Idempotent simulated refund-draft creation.
  * ALWAYS creates drafts in `pending_human_approval` status — NEVER self-approves.
+ * Rejects zero-value monetary refund drafts defensively.
  */
 export function create_refund_draft(
   store: RefundWorkflowStore,
@@ -353,6 +442,13 @@ export function create_refund_draft(
     nowIso?: string;
   }
 ): { draft: RefundDraft; duplicate: boolean } {
+  if (
+    (input.resolution === "refund_recommended" ||
+      input.resolution === "partial_refund_recommended") &&
+    (!Number.isFinite(input.refundAmount) || input.refundAmount <= 0)
+  ) {
+    throw new Error("Cannot create a zero-value monetary refund draft.");
+  }
   const existing = store.getDraftByIdempotencyKey(input.teamScopeKey, input.idempotencyKey);
   if (existing) {
     return { draft: existing, duplicate: true };

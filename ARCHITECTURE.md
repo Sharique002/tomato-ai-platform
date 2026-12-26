@@ -18,7 +18,7 @@
 | **M5 / M5.1** | PII redaction, blocked topics, nested-field hardening & JSON Schema guardrails | Complete & CI green (`1185cee`, `d5060c2`) |
 | **M6 / M6.1** | Prompt registry, datasets, evaluations, promotion & reliability hardening | Complete & CI green (`4f1ba10` / `51990003779`, `694a2e9` / `52010679562`) |
 | **M7 / M7.1** | Tracing, metrics, dashboard, spend visibility & ACL/cost-accuracy hardening | Complete & CI green (`ffe6882`, `8a0ade2`, `e6c96b2`) |
-| **M8** | Refund-resolution reference agent (`apps/refund-agent`) | Implemented & locally verified (23/23 offline eval + gateway E2E) |
+| **M8 / M8.1** | Refund-resolution reference agent (`apps/refund-agent`) & item-validation/clock hardening | Complete (`eef23c4`); M8.1 locally verified (28/28 mocked/offline scenarios) |
 
 ## M7 Observability, Tracing, Metrics & Spend Visibility (`0006_observability_tracing.sql`)
 
@@ -69,6 +69,13 @@ flowchart LR
 - **Untrusted customer input:** Customer messages are delimited strictly inside JSON data — never concatenated as system instructions. Prompt-injection heuristics flag override attempts and escalate cleanly without creating a draft.
 - **Deterministic authority (no LLM override):** Exact integer-paise arithmetic, policy selection, eligibility, currency (`INR`), and `requires_human_approval` are always locked to deterministic tool outputs. Any LLM attempt to alter financial amounts, eligibility, or approval flags is blocked (`model_override_blocked = true`), and malformed JSON falls back safely to a deterministic explanation.
 - **Human approval separation:** `create_refund_draft` is idempotent by `(teamScopeKey, idempotencyKey)` and always initializes status as `pending_human_approval` (`simulated: true`). Only explicit human endpoints (`/approve`, `/reject`) with a `reviewer` can finalize a draft; decided drafts cannot be re-decided (`409`).
+- **Item-selection validation & UTC clock (M8.1):** `validateRequestedItemIds()` rejects empty arrays (`[]`), duplicate item IDs, unknown item IDs, and mixed valid/unknown selections (`information_required`, zero amount, no draft). Full-versus-partial refund status and exact integer-paise totals derive solely from the validated unique subset. `create_refund_draft()` rejects zero-value monetary drafts defensively. Production defaults use current UTC time (`new Date().toISOString()`); tests inject `REFERENCE_CLOCK_ISO` explicitly.
+- **Approval & authentication limitations (M8.1):**
+  - Team API-key authentication (`Authorization: Bearer tmt_...`) identifies the product team calling the Tomato AI gateway; it does **not** authenticate individual human reviewers.
+  - Reviewer names (`reviewer`) supplied to `/api/refunds/drafts/:draft_id/approve` and `/reject` are currently client-supplied strings.
+  - Approval transitions are simulated only (`simulated: true`) — not verified real-world financial authorizations or payment executions.
+  - Revoked gateway team API keys are revalidated when `/api/refunds/resolve` or `/api/observability/summary` calls the gateway, **not** independently revalidated against the gateway on every local in-memory draft/ticket read or approval operation.
+  - **Production recommendation:** Integrate separate reviewer SSO/IdP authentication with RBAC and server-side token/session verification before enabling real refund workflows.
 - **Tenant isolation & privacy:** Drafts and audit tickets are namespaced by SHA-256 hash of the caller's Bearer token (raw keys and raw customer emails/PII are never stored in the agent audit log). Gateway authentication (`401`), blocked topics (`403`), and RPM/budget limits (`429`) fail closed before draft creation.
 
 ## Preserved M1–M7.1 Notes

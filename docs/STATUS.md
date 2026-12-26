@@ -1,6 +1,6 @@
 # Tomato AI — Status & Milestone Acceptance Matrix
 
-**Last Updated:** 2026-12-27 (Phase 09 / M8 Refund-Resolution Reference Agent)
+**Last Updated:** 2026-12-27 (Phase 09.1 / M8 Refund Safety & Validation Hardening)
 **Budget:** ₹0 local development only
 
 > **Verification scope note:** GitHub Actions CI (`ci.yml`) runs `npm run typecheck` and `npm run test` (unit/contract tests with mocked providers). Real PostgreSQL 16 + `pgvector` tests (`npm run test:pg`) and Wrangler dry-run checks (`npm run check:gateway-bundle`) run locally against `/home/shari/tomato-ai-lab`.
@@ -17,21 +17,23 @@
 **Status: COMPLETE & CI GREEN** *(`ffe6882` / run `52012837143`)*
 
 ## M8 — Refund-Resolution Reference Agent (`apps/refund-agent`)
-**Status: IMPLEMENTED & LOCALLY VERIFIED** *(15/15 unit files, 95/95 tests; 23/23 offline eval scenarios = `100%`; 9/9 real PG16 `tomato_app` tests; Wrangler dry-run `1721.49 KiB / gzip: 301.41 KiB`; CI verified on push)*
+**Status: COMPLETE & CI GREEN** *(`eef23c4` / run `52017921245`)*
+
+## M8.1 — Refund Safety & Validation Hardening
+**Status: IMPLEMENTED & LOCALLY VERIFIED** *(15/15 unit files, 97/97 tests; 28/28 mocked/offline eval scenarios — not live model accuracy; 9/9 real PG16 `tomato_app` tests; CI verified on push)*
 
 | Requirement | Status | Evidence |
 |---|---|---|
-| Standalone reference agent consuming Tomato AI gateway only (zero direct Groq/Cloudflare calls) | `TESTED` | `apps/refund-agent/src/gateway-client.ts` rejects direct provider URLs; `grep` check clean |
-| 6 deterministic tools (`lookup_order`, `get_refund_policy`, `check_refund_eligibility`, `calculate_refund_amount`, `create_refund_draft`, `approve_refund_draft`) | `TESTED` | `apps/refund-agent/tests/refund-agent.test.ts` (integer-paise math, idempotent drafts, separate human approval) |
-| Strict `RefundResolutionSchema` + untrusted-input isolation + prompt-injection & model-tampering defense | `TESTED` | Malformed JSON falls back safely; tampered `refund_amount: 999999` / `requires_human_approval: false` overridden & flagged |
-| Local demo UI (`GET /`) with strict CSP, memory-only key, safe DOM rendering | `TESTED` | `200`, CSP `default-src 'none'`, no `localStorage`, no `innerHTML` |
-| End-to-end integration (`apps/refund-agent` → Tomato AI Gateway) | `TESTED` | `m8.refund-agent-integration.test.ts` (M1 `401` rejection, M5 PII redaction + `json_schema`, M6 `prompt_name` v1, M7 async trace persisted without PII, observability proxy `200`, human reject `200`) |
-| 23-scenario deterministic offline evaluation dataset (`>= 20` required) | `TESTED` | `REFUND_EVAL_DATASET`: `23/23` passed (`100%` accuracy, ₹0 spent, zero live calls) |
+| Deterministic `requested_item_ids` validation (rejects empty `[]`, duplicates, unknown IDs, mixed valid/unknown; zero-value monetary draft prevention) | `TESTED` | `validateRequestedItemIds()` + `create_refund_draft()` guard + unit/HTTP regression tests (`refund-agent.test.ts`) |
+| Default clock changed to current UTC timestamp (`new Date().toISOString()`) with injected `REFERENCE_CLOCK_ISO` in deterministic tests | `TESTED` | `tools.ts` + `agent.ts` + explicit 19-day vs 41-day expiry tests |
+| 28-scenario mocked/offline evaluation dataset (23 preserved + 5 item-selection regressions) | `TESTED` | `REFUND_EVAL_DATASET`: `28/28` (`100%` mocked/offline scenario pass rate; not live model accuracy) |
+| Team key vs reviewer auth, client-supplied reviewer names, simulated approval, and revoked-key revalidation limits documented | `IMPLEMENTED` | `ARCHITECTURE.md`, `DEVELOPMENT.md`, `docs/STATUS.md` |
 
 ## M8 Known Limitations
 - Drafts and audit tickets inside `apps/refund-agent` use a tenant-scoped in-memory store for zero-cost demonstration (no persistent payment ledger or external payment gateway).
+- Team API-key authentication is not reviewer authentication: `reviewer` names are client-supplied strings, approvals are simulated (`simulated: true`), and revoked gateway keys are not independently revalidated on every local draft read/approval operation. Separate reviewer SSO/IdP auth + token introspection is recommended before production use.
 - Prompt-injection detection uses deterministic local regex patterns as defense-in-depth alongside hard deterministic tool rules and human approval gates.
-- Automated tests and `npm run demo:refund-agent` use mocked upstream provider responses to stay within the ₹0 free-quota constraint.
+- Automated tests and `npm run demo:refund-agent` report mocked/offline scenario pass rates using mocked upstream provider responses (not live model accuracy) to preserve the ₹0 free-quota constraint.
 
 ## M7.1 — Security & Cost-Accuracy Hardening
 **Status: COMPLETE & CI GREEN** *(`8a0ade2` / run `52014146622`; Phase 08.2 `e6c96b2` / run `52016543044`)*

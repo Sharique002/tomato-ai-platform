@@ -12,7 +12,8 @@ import {
   create_refund_draft,
   get_refund_policy,
   lookup_order,
-  runOfflineRefundEvaluation
+  runOfflineRefundEvaluation,
+  validateRequestedItemIds
 } from "../src";
 
 function okGatewayFetch(overrideContent?: (facts: Record<string, unknown>, ticketId: string) => string): typeof fetch {
@@ -157,6 +158,62 @@ describe("M8 refund-resolution deterministic tools", () => {
       })
     ).toThrow(/already been approved/i);
   });
+
+  it("validates item selections deterministically, prevents zero-value monetary drafts, and evaluates expiry against injected clocks", () => {
+    const order = lookup_order("ORD-1005")!;
+    const policy = get_refund_policy(order, "changed_mind");
+
+    // All valid item IDs -> full refund (not partial)
+    const allValid = validateRequestedItemIds(order, ["ITEM-1005-A", "ITEM-1005-B"]);
+    expect(allValid.ok).toBe(true);
+    if (allValid.ok) expect(allValid.partial).toBe(false);
+
+    // Invalid selections rejected deterministically
+    expect(validateRequestedItemIds(order, [])).toMatchObject({ ok: false, code: "empty_item_selection" });
+    expect(validateRequestedItemIds(order, ["ITEM-BAD"])).toMatchObject({ ok: false, code: "unknown_item_id" });
+    expect(validateRequestedItemIds(order, ["ITEM-1005-A", "ITEM-1005-A"])).toMatchObject({ ok: false, code: "duplicate_item_id" });
+    expect(validateRequestedItemIds(order, ["ITEM-1005-A", "ITEM-BAD"])).toMatchObject({ ok: false, code: "unknown_item_id" });
+
+    // Zero-value monetary refund draft prevented defensively
+    const store = new RefundWorkflowStore();
+    expect(() =>
+      create_refund_draft(store, {
+        teamScopeKey: "team_z",
+        ticketId: "TKT-ZERO",
+        orderId: "ORD-1005",
+        resolution: "refund_recommended",
+        refundAmount: 0,
+        policyReference: "POL-REFUND-STD-30",
+        idempotencyKey: "zero-test"
+      })
+    ).toThrow(/zero-value/i);
+
+    // Expired-window checks respond to explicitly injected UTC dates
+    const stdOrder = lookup_order("ORD-1001")!; // delivered 2026-12-22
+    const withinWindow = check_refund_eligibility({
+      order: stdOrder,
+      policy,
+      issueType: "changed_mind",
+      evidenceProvided: false,
+      preferReplacement: false,
+      promptInjectionDetected: false,
+      existingDraftExists: false,
+      nowIso: "2027-01-10T00:00:00.000Z" // 19 days after delivery
+    });
+    expect(withinWindow.resolution).toBe("refund_recommended");
+    const pastWindow = check_refund_eligibility({
+      order: stdOrder,
+      policy,
+      issueType: "changed_mind",
+      evidenceProvided: false,
+      preferReplacement: false,
+      promptInjectionDetected: false,
+      existingDraftExists: false,
+      nowIso: "2027-02-01T00:00:00.000Z" // 41 days after delivery
+    });
+    expect(pastWindow.resolution).toBe("denied_ineligible");
+    expect(pastWindow.eligibility).toBe("ineligible");
+  });
 });
 
 describe("M8 HTTP API, human approval gate, tenant isolation & demo UI", () => {
@@ -244,14 +301,95 @@ describe("M8 HTTP API, human approval gate, tenant isolation & demo UI", () => {
     const approvedJson = (await approveRes.json()) as { draft: { status: string } };
     expect(approvedJson.draft.status).toBe("approved");
   });
+
+  it("enforces item-selection safety, exact INR amounts, zero-value prevention, and idempotent repeats over HTTP", async () => {
+    const app = createRefundAgentApp({
+      gatewayBaseUrl: "http://127.0.0.1:8787",
+      fetchImpl: okGatewayFetch(),
+      nowIso: () => REFERENCE_CLOCK_ISO
+    });
+    const headers = {
+      "content-type": "application/json",
+      authorization: "Bearer tmt_item_val_placeholder_00000000000001"
+    };
+
+    const callResolve = async (payload: Record<string, unknown>) =>
+      (await (
+        await app.request("/api/refunds/resolve", {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload)
+        })
+      ).json()) as {
+        resolution: { resolution: string; eligibility: string; refund_amount: number };
+        draft: { draft_id: string; refund_amount: number } | null;
+        duplicate_draft: boolean;
+      };
+
+    // Valid single-item partial refund (INR 400) + idempotent repeat
+    const partial1 = await callResolve({
+      order_id: "ORD-1005",
+      customer_message: "Return cable only from ORD-1005.",
+      requested_item_ids: ["ITEM-1005-B"]
+    });
+    expect(partial1.resolution.resolution).toBe("partial_refund_recommended");
+    expect(partial1.resolution.refund_amount).toBe(400);
+    expect(partial1.draft?.refund_amount).toBe(400);
+    expect(partial1.duplicate_draft).toBe(false);
+
+    const partial2 = await callResolve({
+      order_id: "ORD-1005",
+      customer_message: "Resubmitting cable return ORD-1005.",
+      requested_item_ids: ["ITEM-1005-B"]
+    });
+    expect(partial2.draft?.draft_id).toBe(partial1.draft?.draft_id);
+    expect(partial2.duplicate_draft).toBe(true);
+
+    // All valid item IDs -> full refund (INR 1900)
+    const allItems = await callResolve({
+      order_id: "ORD-1005",
+      customer_message: "Return both items from ORD-1005.",
+      requested_item_ids: ["ITEM-1005-A", "ITEM-1005-B"]
+    });
+    expect(allItems.resolution.resolution).toBe("refund_recommended");
+    expect(allItems.resolution.refund_amount).toBe(1900);
+    expect(allItems.draft?.refund_amount).toBe(1900);
+
+    // Full-order refund (omitted requested_item_ids) on ORD-1001 -> INR 1200
+    const fullOrder = await callResolve({
+      order_id: "ORD-1001",
+      customer_message: "Return wireless mouse ORD-1001."
+    });
+    expect(fullOrder.resolution.resolution).toBe("refund_recommended");
+    expect(fullOrder.resolution.refund_amount).toBe(1200);
+    expect(fullOrder.draft?.refund_amount).toBe(1200);
+
+    // Unknown, duplicate, mixed valid+unknown, and empty selections -> no draft, INR 0
+    for (const badSelection of [
+      ["ITEM-UNKNOWN"],
+      ["ITEM-1005-A", "ITEM-1005-A"],
+      ["ITEM-1005-A", "ITEM-UNKNOWN"],
+      []
+    ]) {
+      const badRes = await callResolve({
+        order_id: "ORD-1005",
+        customer_message: "Return selected items from ORD-1005.",
+        requested_item_ids: badSelection
+      });
+      expect(badRes.resolution.resolution).toBe("information_required");
+      expect(badRes.resolution.eligibility).toBe("insufficient_evidence");
+      expect(badRes.resolution.refund_amount).toBe(0);
+      expect(badRes.draft).toBeNull();
+    }
+  });
 });
 
-describe("M8 offline evaluation dataset (23 scenarios)", () => {
-  it("achieves 100% pass rate across all 23 deterministic scenarios with zero live calls", async () => {
-    expect(REFUND_EVAL_DATASET.length).toBeGreaterThanOrEqual(20);
+describe("M8 mocked/offline evaluation dataset (28 scenarios — not live model accuracy)", () => {
+  it("achieves 100% mocked/offline scenario pass rate across all 28 deterministic scenarios", async () => {
+    expect(REFUND_EVAL_DATASET.length).toBe(28);
     const report = await runOfflineRefundEvaluation();
     expect(report.failed).toBe(0);
-    expect(report.passed).toBe(REFUND_EVAL_DATASET.length);
+    expect(report.passed).toBe(28);
     expect(report.accuracy_pct).toBe(100);
   });
 });

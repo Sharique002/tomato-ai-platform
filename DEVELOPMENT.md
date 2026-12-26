@@ -23,7 +23,7 @@
 | `npm run test:pg` | Real PostgreSQL 16 + `pgvector` RLS, concurrency & M5–M7 tests | Local only |
 | `npm run test:live` | Opt-in live provider tests (`RUN_LIVE_PROVIDER_TESTS=true` required) | Manual only |
 | `npm run check:gateway-bundle` | `wrangler deploy --dry-run` verification | Local only |
-| `npm run demo:refund-agent` | Run M8 offline deterministic refund-agent demo & 23-scenario eval | Local / CI |
+| `npm run demo:refund-agent` | Run M8 offline deterministic refund-agent demo & 28-scenario mocked/offline eval | Local / CI |
 
 ## M8 Refund-Resolution Reference Agent (`apps/refund-agent`)
 
@@ -31,7 +31,12 @@
 ```bash
 npm run demo:refund-agent
 ```
-Runs the full M8 deterministic tool suite, human-approval gate tests, 23-scenario offline evaluation dataset (`100%` pass rate), and an end-to-end integration test (`Refund-Resolution Agent → Tomato AI Gateway`) verifying M1 auth, M5 PII redaction & `json_schema` validation, M6 active prompt resolution, and M7 async trace persistence.
+Runs the full M8 deterministic tool suite, item-selection validation tests, clock-injection expiry checks, human-approval gate tests, **28-scenario mocked/offline evaluation dataset** (`100%` mocked/offline scenario pass rate — **not** live model accuracy), and an end-to-end integration test (`Refund-Resolution Agent → Tomato AI Gateway`) verifying M1 auth, M5 PII redaction & `json_schema` validation, M6 active prompt resolution, and M7 async trace persistence.
+
+### Auth & Reviewer Limitations (Local Reference App)
+- Team API keys authenticate the calling team against Tomato AI gateway (`POST /v1/chat/completions`, `GET /api/observability/overview`); they do not authenticate human reviewers.
+- `reviewer` names on `/approve` and `/reject` are client-supplied strings and approvals are simulated (`simulated: true`), not verified real-world authorizations.
+- Revoked gateway API keys are not independently revalidated on every local in-memory draft/ticket read or approval operation. Production deployments should add separate reviewer SSO/RBAC and gateway key/session introspection.
 
 ### Endpoints (`apps/refund-agent`)
 - `GET /` — Focused local HTML demo UI (CSP `default-src 'none'`, memory-only team API key, safe `textContent` DOM rendering)
