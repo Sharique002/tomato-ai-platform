@@ -30,6 +30,7 @@ import {
   type RpmCheckResult,
   type TeamRecord,
   type TeamRepository,
+  type AccountingSource,
   type TeamUsagePeriodRecord,
   type UsageLedgerRecord,
   type UsageSettlementInput
@@ -94,8 +95,10 @@ interface UsagePeriodRow extends Record<string, unknown> {
   team_id: string;
   period_start: Date | string;
   tokens_used: string | number;
+  estimated_tokens_used: string | number;
   tokens_reserved: string | number;
   spend_inr: string;
+  estimated_spend_inr: string;
   spend_reserved_inr: string;
 }
 
@@ -115,6 +118,11 @@ interface LedgerRow extends Record<string, unknown> {
   output_tokens: number | null;
   total_tokens: number | null;
   estimated_cost_inr: string | null;
+  estimated_tokens: string | number | null;
+  estimated_usage_cost_inr: string | null;
+  accounting_source: AccountingSource;
+  overage_tokens: string | number;
+  overage_cost_inr: string;
   cost_is_estimate: boolean;
   pricing_source: string | null;
   pricing_effective_date: string | null;
@@ -410,11 +418,11 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
             spend_reserved_inr: string;
           }>(
             `SELECT
-               (p.tokens_used + p.tokens_reserved + $3::bigint) <= $4::bigint AS token_ok,
-               (p.spend_inr + p.spend_reserved_inr + $5::numeric(14,6)) <= $6::numeric(14,4) AS spend_ok,
-               p.tokens_used,
+               (p.tokens_used + p.estimated_tokens_used + p.tokens_reserved + $3::bigint) <= $4::bigint AS token_ok,
+               (p.spend_inr + p.estimated_spend_inr + p.spend_reserved_inr + $5::numeric(14,6)) <= $6::numeric(14,4) AS spend_ok,
+               (p.tokens_used + p.estimated_tokens_used) AS tokens_used,
                p.tokens_reserved,
-               p.spend_inr,
+               (p.spend_inr + p.estimated_spend_inr) AS spend_inr,
                p.spend_reserved_inr
              FROM team_usage_periods AS p
              WHERE p.team_id = $1 AND p.period_start = $2::date
@@ -520,8 +528,9 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
             period_start: Date | string;
             reserved_tokens: string | number;
             reserved_cost_inr: string;
+            pricing_source: string | null;
           }>(
-            `SELECT status, period_start, reserved_tokens, reserved_cost_inr
+            `SELECT status, period_start, reserved_tokens, reserved_cost_inr, pricing_source
              FROM usage_ledger
              WHERE id = $1
              FOR UPDATE`,
@@ -533,16 +542,43 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
           }
 
           const periodStart = toDateString(ledger.period_start);
-          const hasUsage =
+          const hasActualUsage =
             input.outcome === "completed" &&
             input.totalTokens !== undefined &&
             input.inputTokens !== undefined &&
             input.outputTokens !== undefined;
-          const actualTokens = hasUsage ? input.totalTokens! : 0;
+          const isUnavailableCompletion =
+            !hasActualUsage &&
+            (input.outcome === "completed" ||
+              input.outcome === "completed_usage_unavailable");
+
+          const actualTokens = hasActualUsage ? input.totalTokens! : 0;
           const actualCostInr =
-            hasUsage && input.estimatedCostInr !== undefined
+            hasActualUsage && input.estimatedCostInr !== undefined
               ? input.estimatedCostInr
               : "0.000000";
+
+          // On completed_usage_unavailable, convert the reservation into separately
+          // tracked estimated usage so successful inference cannot bypass budgets.
+          const estimatedTokensToCharge = isUnavailableCompletion
+            ? Number(ledger.reserved_tokens)
+            : 0;
+          const hasPricingReservation = ledger.pricing_source !== null;
+          const estimatedSpendToCharge =
+            isUnavailableCompletion && hasPricingReservation
+              ? ledger.reserved_cost_inr
+              : "0.000000";
+
+          const ledgerStatus = hasActualUsage
+            ? "completed"
+            : isUnavailableCompletion
+              ? "completed_usage_unavailable"
+              : input.outcome;
+          const accountingSource: AccountingSource = hasActualUsage
+            ? "provider_reported"
+            : isUnavailableCompletion
+              ? "reservation_estimate"
+              : "released";
 
           await tx.query(
             `UPDATE team_usage_periods
@@ -550,6 +586,8 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
                     spend_reserved_inr = GREATEST(0, spend_reserved_inr - $4::numeric(14,6)),
                     tokens_used = tokens_used + $5::bigint,
                     spend_inr = spend_inr + $6::numeric(14,6),
+                    estimated_tokens_used = estimated_tokens_used + $7::bigint,
+                    estimated_spend_inr = estimated_spend_inr + $8::numeric(14,6),
                     updated_at = NOW()
               WHERE team_id = $1 AND period_start = $2::date`,
             [
@@ -558,7 +596,9 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
               ledger.reserved_tokens,
               ledger.reserved_cost_inr,
               actualTokens,
-              actualCostInr
+              actualCostInr,
+              estimatedTokensToCharge,
+              estimatedSpendToCharge
             ]
           );
 
@@ -569,30 +609,45 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
                     model = $4,
                     input_tokens = $5,
                     output_tokens = $6,
-                    total_tokens = $7,
+                    total_tokens = $7::integer,
                     estimated_cost_inr = $8::numeric(14,6),
-                    pricing_source = COALESCE($9, pricing_source),
-                    pricing_effective_date = COALESCE($10, pricing_effective_date),
-                    exchange_rate_usd_to_inr = COALESCE($11::numeric(12,4), exchange_rate_usd_to_inr),
-                    provider_metering = $12::jsonb,
-                    usage_available = $13,
-                    error_code = $14,
+                    estimated_tokens = $9::bigint,
+                    estimated_usage_cost_inr = $10::numeric(14,6),
+                    accounting_source = $11,
+                    overage_tokens = CASE
+                      WHEN $15::boolean THEN GREATEST(0::bigint, ($7::integer)::bigint - reserved_tokens)
+                      ELSE 0::bigint
+                    END,
+                    overage_cost_inr = CASE
+                      WHEN $15::boolean AND $8::numeric(14,6) IS NOT NULL
+                        THEN GREATEST(0::numeric(14,6), $8::numeric(14,6) - reserved_cost_inr)
+                      ELSE 0::numeric(14,6)
+                    END,
+                    pricing_source = COALESCE($12, pricing_source),
+                    pricing_effective_date = COALESCE($13, pricing_effective_date),
+                    exchange_rate_usd_to_inr = COALESCE($14::numeric(12,4), exchange_rate_usd_to_inr),
+                    provider_metering = $16::jsonb,
+                    usage_available = $15::boolean,
+                    error_code = $17,
                     settled_at = NOW()
               WHERE id = $1`,
             [
               input.ledgerId,
-              hasUsage ? "completed" : input.outcome === "completed" ? "completed_usage_unavailable" : input.outcome,
+              ledgerStatus,
               input.provider ?? null,
               input.model ?? null,
-              hasUsage ? input.inputTokens! : null,
-              hasUsage ? input.outputTokens! : null,
-              hasUsage ? input.totalTokens! : null,
-              hasUsage && input.estimatedCostInr !== undefined ? input.estimatedCostInr : null,
+              hasActualUsage ? input.inputTokens! : null,
+              hasActualUsage ? input.outputTokens! : null,
+              hasActualUsage ? input.totalTokens! : null,
+              hasActualUsage && input.estimatedCostInr !== undefined ? input.estimatedCostInr : null,
+              isUnavailableCompletion ? estimatedTokensToCharge : null,
+              isUnavailableCompletion && hasPricingReservation ? estimatedSpendToCharge : null,
+              accountingSource,
               input.pricingSource ?? null,
               input.pricingEffectiveDate ?? null,
               input.exchangeRateUsdToInr ?? null,
+              hasActualUsage,
               input.providerMetering ? JSON.stringify(input.providerMetering) : null,
-              hasUsage,
               input.errorCode ?? null
             ]
           );
@@ -609,7 +664,7 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
       return run(async (client) => {
         return withTenantTransaction(client, teamId, async (tx) => {
           const res = await tx.query<UsagePeriodRow>(
-            `SELECT team_id, period_start, tokens_used, tokens_reserved, spend_inr, spend_reserved_inr
+            `SELECT team_id, period_start, tokens_used, estimated_tokens_used, tokens_reserved, spend_inr, estimated_spend_inr, spend_reserved_inr
              FROM team_usage_periods
              WHERE team_id = $1 AND period_start = $2::date`,
             [teamId, periodStart]
@@ -620,8 +675,10 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
             teamId: row.team_id,
             periodStart: toDateString(row.period_start),
             tokensUsed: Number(row.tokens_used),
+            estimatedTokensUsed: Number(row.estimated_tokens_used),
             tokensReserved: Number(row.tokens_reserved),
             spendInr: String(row.spend_inr),
+            estimatedSpendInr: String(row.estimated_spend_inr),
             spendReservedInr: String(row.spend_reserved_inr)
           };
         });
@@ -653,6 +710,11 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
             outputTokens: row.output_tokens === null ? null : Number(row.output_tokens),
             totalTokens: row.total_tokens === null ? null : Number(row.total_tokens),
             estimatedCostInr: row.estimated_cost_inr === null ? null : String(row.estimated_cost_inr),
+            estimatedTokens: row.estimated_tokens === null ? null : Number(row.estimated_tokens),
+            estimatedUsageCostInr: row.estimated_usage_cost_inr === null ? null : String(row.estimated_usage_cost_inr),
+            accountingSource: row.accounting_source,
+            overageTokens: Number(row.overage_tokens ?? 0),
+            overageCostInr: String(row.overage_cost_inr ?? "0.000000"),
             costIsEstimate: row.cost_is_estimate,
             pricingSource: row.pricing_source,
             pricingEffectiveDate: row.pricing_effective_date,

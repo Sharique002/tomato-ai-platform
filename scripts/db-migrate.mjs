@@ -7,7 +7,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const migrationDir = path.resolve(__dirname, "../packages/db/migrations");
 const migrationFiles = [
   "0001_teams_and_api_keys.sql",
-  "0002_budgets_usage_and_rate_limits.sql"
+  "0002_budgets_usage_and_rate_limits.sql",
+  "0003_estimated_usage_accounting.sql"
 ];
 
 const connectionString =

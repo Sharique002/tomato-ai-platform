@@ -5,6 +5,7 @@ import {
   getUtcMinuteWindow,
   getUtcMonthPeriodStart,
   hashApiKey,
+  type AccountingSource,
   type BudgetReservationInput,
   type BudgetReservationResult,
   type ProvisionTeamInput,
@@ -49,14 +50,19 @@ export function createInMemoryTeamRepo(): TeamRepository & {
     }
   >();
   const rateWindows = new Map<string, number>();
-  const periods = new Map<string, {
-    teamId: string;
-    periodStart: string;
-    tokensUsed: number;
-    tokensReserved: number;
-    spendInr: number;
-    spendReservedInr: number;
-  }>();
+  const periods = new Map<
+    string,
+    {
+      teamId: string;
+      periodStart: string;
+      tokensUsed: number;
+      estimatedTokensUsed: number;
+      tokensReserved: number;
+      spendInr: number;
+      estimatedSpendInr: number;
+      spendReservedInr: number;
+    }
+  >();
   const ledger = new Map<string, UsageLedgerRecord>();
   const storedHashes = new Set<string>();
   const rawKeysSeen = new Set<string>();
@@ -65,15 +71,19 @@ export function createInMemoryTeamRepo(): TeamRepository & {
     teamId: string;
     periodStart: string;
     tokensUsed: number;
+    estimatedTokensUsed: number;
     tokensReserved: number;
     spendInr: number;
+    estimatedSpendInr: number;
     spendReservedInr: number;
   }): TeamUsagePeriodRecord => ({
     teamId: p.teamId,
     periodStart: p.periodStart,
     tokensUsed: p.tokensUsed,
+    estimatedTokensUsed: p.estimatedTokensUsed,
     tokensReserved: p.tokensReserved,
     spendInr: p.spendInr.toFixed(6),
+    estimatedSpendInr: p.estimatedSpendInr.toFixed(6),
     spendReservedInr: p.spendReservedInr.toFixed(6)
   });
 
@@ -224,34 +234,38 @@ export function createInMemoryTeamRepo(): TeamRepository & {
           teamId: input.teamId,
           periodStart,
           tokensUsed: 0,
+          estimatedTokensUsed: 0,
           tokensReserved: 0,
           spendInr: 0,
+          estimatedSpendInr: 0,
           spendReservedInr: 0
         };
         periods.set(key, period);
       }
-      if (period.tokensUsed + period.tokensReserved + input.reserveTokens > team.tokenBudget) {
+      const usedTokensTotal = period.tokensUsed + period.estimatedTokensUsed;
+      if (usedTokensTotal + period.tokensReserved + input.reserveTokens > team.tokenBudget) {
         return {
           allowed: false,
           reason: "team_token_budget_exceeded",
           periodStart,
           limit: String(team.tokenBudget),
-          used: String(period.tokensUsed),
+          used: String(usedTokensTotal),
           reserved: String(period.tokensReserved)
         };
       }
+      const usedSpendTotal = period.spendInr + period.estimatedSpendInr;
       const reserveCost = Number(input.reserveCostInr);
       const budgetLimit = Number(team.budgetInr);
       if (
         input.enforceInr &&
-        period.spendInr + period.spendReservedInr + reserveCost > budgetLimit + 1e-9
+        usedSpendTotal + period.spendReservedInr + reserveCost > budgetLimit + 1e-9
       ) {
         return {
           allowed: false,
           reason: "team_spend_budget_exceeded",
           periodStart,
           limit: team.budgetInr,
-          used: period.spendInr.toFixed(6),
+          used: usedSpendTotal.toFixed(6),
           reserved: period.spendReservedInr.toFixed(6)
         };
       }
@@ -274,6 +288,11 @@ export function createInMemoryTeamRepo(): TeamRepository & {
         outputTokens: null,
         totalTokens: null,
         estimatedCostInr: null,
+        estimatedTokens: null,
+        estimatedUsageCostInr: null,
+        accountingSource: "pending",
+        overageTokens: 0,
+        overageCostInr: "0.000000",
         costIsEstimate: true,
         pricingSource: input.pricingSource ?? null,
         pricingEffectiveDate: input.pricingEffectiveDate ?? null,
@@ -298,45 +317,76 @@ export function createInMemoryTeamRepo(): TeamRepository & {
         return false;
       }
       const period = periods.get(`${input.teamId}:${entry.periodStart}`);
-      const hasUsage =
+      const hasActualUsage =
         input.outcome === "completed" &&
         input.inputTokens !== undefined &&
         input.outputTokens !== undefined &&
         input.totalTokens !== undefined;
+      const isUnavailable =
+        !hasActualUsage &&
+        (input.outcome === "completed" ||
+          input.outcome === "completed_usage_unavailable");
+      const hasPricing = entry.pricingSource !== null;
+      const estTokens = isUnavailable ? entry.reservedTokens : null;
+      const estCost = isUnavailable && hasPricing ? entry.reservedCostInr : null;
+      const overageTokens = hasActualUsage
+        ? Math.max(0, input.totalTokens! - entry.reservedTokens)
+        : 0;
+      const overageCost =
+        hasActualUsage && input.estimatedCostInr !== undefined
+          ? Math.max(0, Number(input.estimatedCostInr) - Number(entry.reservedCostInr)).toFixed(6)
+          : "0.000000";
+      const accountingSource: AccountingSource = hasActualUsage
+        ? "provider_reported"
+        : isUnavailable
+          ? "reservation_estimate"
+          : "released";
+
       if (period) {
         period.tokensReserved = Math.max(0, period.tokensReserved - entry.reservedTokens);
         period.spendReservedInr = Math.max(
           0,
           period.spendReservedInr - Number(entry.reservedCostInr)
         );
-        if (hasUsage) {
+        if (hasActualUsage) {
           period.tokensUsed += input.totalTokens!;
           if (input.estimatedCostInr !== undefined) {
             period.spendInr += Number(input.estimatedCostInr);
           }
+        } else if (isUnavailable) {
+          period.estimatedTokensUsed += entry.reservedTokens;
+          if (hasPricing) {
+            period.estimatedSpendInr += Number(entry.reservedCostInr);
+          }
         }
       }
+
       ledger.set(entry.id, {
         ...entry,
-        status: hasUsage
+        status: hasActualUsage
           ? "completed"
-          : input.outcome === "completed"
+          : isUnavailable
             ? "completed_usage_unavailable"
             : input.outcome,
         provider: input.provider ?? null,
         model: input.model ?? null,
-        inputTokens: hasUsage ? input.inputTokens! : null,
-        outputTokens: hasUsage ? input.outputTokens! : null,
-        totalTokens: hasUsage ? input.totalTokens! : null,
+        inputTokens: hasActualUsage ? input.inputTokens! : null,
+        outputTokens: hasActualUsage ? input.outputTokens! : null,
+        totalTokens: hasActualUsage ? input.totalTokens! : null,
         estimatedCostInr:
-          hasUsage && input.estimatedCostInr !== undefined
+          hasActualUsage && input.estimatedCostInr !== undefined
             ? input.estimatedCostInr
             : null,
+        estimatedTokens: estTokens,
+        estimatedUsageCostInr: estCost,
+        accountingSource,
+        overageTokens,
+        overageCostInr: overageCost,
         pricingSource: input.pricingSource ?? entry.pricingSource,
         pricingEffectiveDate: input.pricingEffectiveDate ?? entry.pricingEffectiveDate,
         exchangeRateUsdToInr: input.exchangeRateUsdToInr ?? entry.exchangeRateUsdToInr,
         providerMetering: input.providerMetering ?? null,
-        usageAvailable: hasUsage,
+        usageAvailable: hasActualUsage,
         errorCode: input.errorCode ?? null,
         settledAt: new Date().toISOString()
       });

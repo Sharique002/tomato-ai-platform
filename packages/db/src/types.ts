@@ -156,10 +156,18 @@ export interface TeamUsagePeriodRecord {
   readonly teamId: string;
   readonly periodStart: string;
   readonly tokensUsed: number;
+  readonly estimatedTokensUsed: number;
   readonly tokensReserved: number;
   readonly spendInr: string;
+  readonly estimatedSpendInr: string;
   readonly spendReservedInr: string;
 }
+
+export type AccountingSource =
+  | "pending"
+  | "provider_reported"
+  | "reservation_estimate"
+  | "released";
 
 export interface UsageLedgerRecord {
   readonly id: string;
@@ -177,6 +185,11 @@ export interface UsageLedgerRecord {
   readonly outputTokens: number | null;
   readonly totalTokens: number | null;
   readonly estimatedCostInr: string | null;
+  readonly estimatedTokens: number | null;
+  readonly estimatedUsageCostInr: string | null;
+  readonly accountingSource: AccountingSource;
+  readonly overageTokens: number;
+  readonly overageCostInr: string;
   readonly costIsEstimate: boolean;
   readonly pricingSource: string | null;
   readonly pricingEffectiveDate: string | null;

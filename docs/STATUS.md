@@ -1,6 +1,6 @@
 # Tomato AI — Status & Milestone Acceptance Matrix
 
-**Last Updated:** 2026-12-26 (Phase 04 / M3)
+**Last Updated:** 2026-12-26 (Phase 04.1 / M3 Budget Accounting Hardening)
 **Budget:** ₹0 local development only
 
 ## M1 — Gateway, Provider Integration, Streaming, Tools & Team API Keys
@@ -24,7 +24,9 @@
 
 ## Known M3 Limitations
 - Default `ENFORCE_INR_BUDGET="false"` and no vendor prices are hardcoded; strict INR enforcement requires operator-supplied `PROVIDER_COST_PROFILES_JSON` and `USD_TO_INR_RATE`.
-- Streaming calls without `stream_options.include_usage` (or where upstream omits usage) settle as `completed_usage_unavailable` with `NULL` token/cost fields and release the reservation rather than fabricating zero usage.
+- Migration `0003_estimated_usage_accounting.sql` (applied & idempotency verified): `completed_usage_unavailable` keeps actual token/cost columns `NULL` (`accounting_source = 'reservation_estimate'`) and counts the reservation against monthly budgets via `estimated_tokens_used` / `estimated_spend_inr`; overages are tracked in `overage_tokens` / `overage_cost_inr`.
+- `ENFORCE_INR_BUDGET=false` no longer blocks on INR exhaustion even when valid pricing profiles exist (profiles still feed M2 routing and optional ledger estimates); `ENFORCE_INR_BUDGET=true` enforces budgets and rejects missing pricing.
+- Pre-request token estimation (`estimateRequestTokens`) uses UTF-8 bytes + framing overhead, defaults omitted output limit to `1024`, and clamps to `128,000` input / `32,768` output (conservative heuristic, not exact vendor tokenization).
 - M3 tests use local PostgreSQL 16 + mocked provider `fetch`; remote Neon/Hyperdrive deployment remains pending.
 
 ## M4–M8 — Not Started

@@ -208,6 +208,21 @@ describe("M2 routing decision engine", () => {
     ]);
     expect(d1.candidates).toEqual(d2.candidates);
   });
+
+  it("estimateRequestTokens defaults omitted output to 1024, includes framing overhead, and bounds extremes", () => {
+    const omitted = estimateRequestTokens({
+      messages: [{ role: "user", content: "hi" }]
+    });
+    expect(omitted.outputTokens).toBe(1024);
+    expect(omitted.inputTokens).toBeGreaterThanOrEqual(8);
+
+    const capped = estimateRequestTokens({
+      messages: [{ role: "user", content: "a".repeat(600_000) }],
+      max_completion_tokens: 100_000
+    });
+    expect(capped.inputTokens).toBe(128_000);
+    expect(capped.outputTokens).toBe(32_768);
+  });
 });
 
 describe("M2 circuit breaker", () => {

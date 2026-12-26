@@ -660,7 +660,7 @@ export function createApp(options: CreateAppOptions = {}) {
         stream: parsed.data.stream,
         reserveTokens,
         reserveCostInr,
-        enforceInr: enforceInrRequested || pricingReady,
+        enforceInr: enforceInrRequested,
         pricingSource: reservationPricingSource,
         pricingEffectiveDate: reservationPricingDate,
         exchangeRateUsdToInr: reservationExchangeRate,

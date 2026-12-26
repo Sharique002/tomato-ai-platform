@@ -81,32 +81,47 @@ export const DEFAULT_PROVISIONAL_QUALITY_PROFILES: readonly ProviderQualityProfi
     }
   ]);
 
-export const DEFAULT_ESTIMATED_OUTPUT_TOKENS = 512;
+export const DEFAULT_ESTIMATED_OUTPUT_TOKENS = 1024;
+export const MAX_ESTIMATED_INPUT_TOKENS = 128_000;
+export const MAX_ESTIMATED_OUTPUT_TOKENS = 32_768;
+
+const utf8Encoder = new TextEncoder();
 
 export interface EstimatedRequestTokens {
   readonly inputTokens: number;
   readonly outputTokens: number;
 }
 
+/**
+ * Conservative bounded pre-request heuristic (NOT exact provider tokenization):
+ * - Uses UTF-8 byte length (~4 bytes/token) plus per-message chat framing overhead.
+ * - Defaults omitted completion limit to 1024 tokens to reduce under-reservation.
+ * - Clamps estimates to safe upper bounds to avoid runaway integer overflow.
+ */
 export function estimateRequestTokens(
   request: Pick<ChatCompletionRequest, "messages" | "tools" | "max_completion_tokens" | "max_tokens">
 ): EstimatedRequestTokens {
-  let chars = 0;
+  let bytes = 0;
   for (const message of request.messages) {
     if (typeof message.content === "string") {
-      chars += message.content.length;
+      bytes += utf8Encoder.encode(message.content).length;
     }
     if ("tool_calls" in message && Array.isArray(message.tool_calls)) {
-      chars += JSON.stringify(message.tool_calls).length;
+      bytes += utf8Encoder.encode(JSON.stringify(message.tool_calls)).length;
     }
   }
   if (request.tools) {
-    chars += JSON.stringify(request.tools).length;
+    bytes += utf8Encoder.encode(JSON.stringify(request.tools)).length;
   }
 
+  const framingOverhead = request.messages.length * 4 + 3;
+  const rawInput = Math.max(1, Math.ceil(bytes / 4) + framingOverhead);
+  const requestedOutput =
+    resolveMaxCompletionTokens(request) ?? DEFAULT_ESTIMATED_OUTPUT_TOKENS;
+
   return {
-    inputTokens: Math.max(1, Math.ceil(chars / 4)),
-    outputTokens: resolveMaxCompletionTokens(request) ?? DEFAULT_ESTIMATED_OUTPUT_TOKENS
+    inputTokens: Math.min(rawInput, MAX_ESTIMATED_INPUT_TOKENS),
+    outputTokens: Math.min(Math.max(1, requestedOutput), MAX_ESTIMATED_OUTPUT_TOKENS)
   };
 }
 

@@ -359,4 +359,177 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
     expect(inrPeriod?.spendReservedInr).toBe("0.000000");
     expect(inrPeriod?.spendInr).toBe("0.000000");
   });
+
+  it("Phase 04.1: persists estimated usage on unavailable completion, reconciles overages, prevents double-settle, and honors ENFORCE_INR_BUDGET=false", async () => {
+    const repo = createPostgresTeamRepository(appDatabaseUrl!);
+    const nowMs = 1_766_755_200_000;
+
+    // 1. Unavailable completion keeps actuals NULL, charges estimated_tokens_used & estimated_spend_inr
+    const estTeam = await repo.provisionTeam({
+      name: "pg-est-usage",
+      tokenBudget: 80,
+      budgetInr: 1.0
+    });
+    createdTeamIds.push(estTeam.teamId);
+
+    const resv = await repo.reserveTeamBudget({
+      teamId: estTeam.teamId,
+      apiKeyId: estTeam.apiKeyId,
+      requestId: "est-req-1",
+      stream: true,
+      reserveTokens: 50,
+      reserveCostInr: "0.400000",
+      enforceInr: true,
+      pricingSource: "pg-test-fixture",
+      pricingEffectiveDate: "2026-12-26",
+      exchangeRateUsdToInr: "84.0000",
+      nowMs
+    });
+    expect(resv.allowed).toBe(true);
+    if (!resv.allowed) return;
+
+    // Concurrent double-settlement MUST settle strictly once ([true, false])
+    const [s1, s2] = await Promise.all([
+      repo.settleUsage({
+        teamId: estTeam.teamId,
+        ledgerId: resv.ledgerId,
+        outcome: "completed_usage_unavailable",
+        provider: "groq",
+        model: "openai/gpt-oss-20b"
+      }),
+      repo.settleUsage({
+        teamId: estTeam.teamId,
+        ledgerId: resv.ledgerId,
+        outcome: "completed_usage_unavailable",
+        provider: "groq",
+        model: "openai/gpt-oss-20b"
+      })
+    ]);
+    expect([s1, s2].filter(Boolean)).toHaveLength(1);
+
+    const period = await repo.getUsagePeriod(estTeam.teamId, resv.periodStart);
+    expect(period?.tokensUsed).toBe(0);
+    expect(period?.estimatedTokensUsed).toBe(50);
+    expect(period?.tokensReserved).toBe(0);
+    expect(period?.spendInr).toBe("0.000000");
+    expect(period?.estimatedSpendInr).toBe("0.400000");
+    expect(period?.spendReservedInr).toBe("0.000000");
+
+    const ledgerRow = (await repo.listUsageLedger(estTeam.teamId))[0]!;
+    expect(ledgerRow.status).toBe("completed_usage_unavailable");
+    expect(ledgerRow.accountingSource).toBe("reservation_estimate");
+    expect(ledgerRow.usageAvailable).toBe(false);
+    expect(ledgerRow.inputTokens).toBeNull();
+    expect(ledgerRow.outputTokens).toBeNull();
+    expect(ledgerRow.totalTokens).toBeNull();
+    expect(ledgerRow.estimatedCostInr).toBeNull();
+    expect(ledgerRow.estimatedTokens).toBe(50);
+    expect(ledgerRow.estimatedUsageCostInr).toBe("0.400000");
+
+    // Estimated tokens count against monthly token budget (50 used + 40 new > 80)
+    const blocked = await repo.reserveTeamBudget({
+      teamId: estTeam.teamId,
+      apiKeyId: estTeam.apiKeyId,
+      requestId: "est-req-2",
+      stream: false,
+      reserveTokens: 40,
+      reserveCostInr: "0.100000",
+      enforceInr: false,
+      nowMs
+    });
+    expect(blocked.allowed).toBe(false);
+    if (!blocked.allowed) {
+      expect(blocked.reason).toBe("team_token_budget_exceeded");
+    }
+
+    // 2. Overage reconciliation recorded explicitly
+    const overTeam = await repo.provisionTeam({ name: "pg-overage", tokenBudget: 500, budgetInr: 10 });
+    createdTeamIds.push(overTeam.teamId);
+    const overResv = await repo.reserveTeamBudget({
+      teamId: overTeam.teamId,
+      apiKeyId: overTeam.apiKeyId,
+      requestId: "over-req-1",
+      stream: false,
+      reserveTokens: 20,
+      reserveCostInr: "0.010000",
+      enforceInr: true,
+      pricingSource: "pg-test-fixture",
+      pricingEffectiveDate: "2026-12-26",
+      exchangeRateUsdToInr: "84.0000",
+      nowMs
+    });
+    expect(overResv.allowed).toBe(true);
+    if (!overResv.allowed) return;
+    await repo.settleUsage({
+      teamId: overTeam.teamId,
+      ledgerId: overResv.ledgerId,
+      outcome: "completed",
+      provider: "groq",
+      model: "openai/gpt-oss-20b",
+      inputTokens: 30,
+      outputTokens: 40,
+      totalTokens: 70,
+      estimatedCostInr: "0.025000"
+    });
+    const overRow = (await repo.listUsageLedger(overTeam.teamId))[0]!;
+    expect(overRow.accountingSource).toBe("provider_reported");
+    expect(overRow.overageTokens).toBe(50);
+    expect(overRow.overageCostInr).toBe("0.015000");
+
+    // 3. ENFORCE_INR_BUDGET=false with valid pricing profiles allows request through real PG
+    const toggleTeam = await repo.provisionTeam({ name: "pg-inr-toggle", tokenBudget: 5000, budgetInr: 0.0001 });
+    createdTeamIds.push(toggleTeam.teamId);
+    const app = createApp({
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            id: "chatcmpl-toggle",
+            object: "chat.completion",
+            created: 1_766_755_200,
+            model: "openai/gpt-oss-20b",
+            choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 }
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        )
+    });
+    const pricingEnv = {
+      ENVIRONMENT: "test",
+      SERVICE_VERSION: "0.1.0",
+      DATABASE_URL: appDatabaseUrl!,
+      GROQ_API_KEY: "gsk_mock_toggle_key_1234",
+      PROVIDER_COST_PROFILES_JSON: JSON.stringify([
+        {
+          provider: "groq",
+          model: "openai/gpt-oss-20b",
+          inputCostPerMillionUsd: 1.0,
+          outputCostPerMillionUsd: 2.0,
+          source: "pg-test-fixture",
+          lastVerified: "2026-12-26"
+        }
+      ]),
+      USD_TO_INR_RATE: "84",
+      ENFORCE_INR_BUDGET: "false"
+    };
+    const allowedRes = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${toggleTeam.apiKey}` },
+        body: JSON.stringify({ model: "groq/openai/gpt-oss-20b", max_completion_tokens: 50, messages: [{ role: "user", content: "hi" }] })
+      },
+      pricingEnv
+    );
+    expect(allowedRes.status).toBe(200);
+    const blockedRes = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${toggleTeam.apiKey}` },
+        body: JSON.stringify({ model: "groq/openai/gpt-oss-20b", max_completion_tokens: 50, messages: [{ role: "user", content: "hi" }] })
+      },
+      { ...pricingEnv, ENFORCE_INR_BUDGET: "true" }
+    );
+    expect(blockedRes.status).toBe(429);
+  });
 });

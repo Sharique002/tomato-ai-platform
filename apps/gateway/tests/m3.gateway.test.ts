@@ -412,14 +412,180 @@ describe("Gateway M3: per-key RPM, token budgets, INR accounting, and streaming 
     expect(rWithUsage?.providerMetering?.neurons).toBe(1.75);
 
     expect(rNoUsage?.usageAvailable).toBe(false);
+    expect(rNoUsage?.inputTokens).toBeNull();
+    expect(rNoUsage?.outputTokens).toBeNull();
     expect(rNoUsage?.totalTokens).toBeNull();
     expect(rNoUsage?.estimatedCostInr).toBeNull();
+    expect(rNoUsage?.accountingSource).toBe("reservation_estimate");
+    expect(rNoUsage?.estimatedTokens).toBe(rNoUsage?.reservedTokens);
+    expect(rNoUsage?.estimatedTokens).toBeGreaterThan(0);
+    expect(rNoUsage?.estimatedUsageCostInr).toBe(rNoUsage?.reservedCostInr);
+    expect(Number(rNoUsage?.estimatedUsageCostInr)).toBeGreaterThan(0);
 
     expect(rCancelled?.errorCode).toBe("client_cancelled");
+    expect(rCancelled?.accountingSource).toBe("released");
+    expect(rCancelled?.estimatedTokens).toBeNull();
 
     const period = await repo.getUsagePeriod(team.teamId);
     expect(period?.tokensUsed).toBe(12);
+    expect(period?.estimatedTokensUsed).toBe(rNoUsage?.reservedTokens);
+    expect(Number(period?.estimatedSpendInr)).toBeCloseTo(
+      Number(rNoUsage?.reservedCostInr),
+      6
+    );
     expect(period?.tokensReserved).toBe(0);
     expect(period?.spendReservedInr).toBe("0.000000");
+  });
+
+  it("Finding 1: non-streaming and streaming unavailable usage count estimated tokens/INR against budget and reconcile overages", async () => {
+    const repo = createInMemoryTeamRepo();
+    const team = await repo.provisionTeam({ tokenBudget: 50, budgetInr: 10 });
+
+    // Non-streaming response omitting `usage`
+    const noUsageApp = createApp({
+      teamRepository: repo,
+      fetchImpl: async () => okJson("openai/gpt-oss-20b")
+    });
+    const res1 = await noUsageApp.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${team.apiKey}` },
+        body: JSON.stringify({
+          model: "groq/openai/gpt-oss-20b",
+          max_completion_tokens: 20,
+          messages: [{ role: "user", content: "hello" }]
+        })
+      },
+      BASE_ENV
+    );
+    expect(res1.status).toBe(200);
+    const ledger1 = (await repo.listUsageLedger(team.teamId))[0]!;
+    expect(ledger1.status).toBe("completed_usage_unavailable");
+    expect(ledger1.usageAvailable).toBe(false);
+    expect(ledger1.inputTokens).toBeNull();
+    expect(ledger1.outputTokens).toBeNull();
+    expect(ledger1.totalTokens).toBeNull();
+    expect(ledger1.estimatedCostInr).toBeNull();
+    expect(ledger1.accountingSource).toBe("reservation_estimate");
+    expect(ledger1.estimatedTokens).toBe(ledger1.reservedTokens); // 9 input + 20 output = 29
+    expect(ledger1.estimatedUsageCostInr).toBe(ledger1.reservedCostInr);
+
+    // Next request needs 29 tokens, only 21 remain after estimated charge -> MUST return 429!
+    const blocked = await noUsageApp.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${team.apiKey}` },
+        body: JSON.stringify({
+          model: "groq/openai/gpt-oss-20b",
+          max_completion_tokens: 20,
+          messages: [{ role: "user", content: "hello" }]
+        })
+      },
+      BASE_ENV
+    );
+    expect(blocked.status).toBe(429);
+    expect(OpenAiErrorEnvelopeSchema.parse(await blocked.json()).error.code).toBe(
+      "team_token_budget_exceeded"
+    );
+
+    // Repeated settlement MUST NOT double-charge
+    const secondSettle = await repo.settleUsage({
+      teamId: team.teamId,
+      ledgerId: ledger1.id,
+      outcome: "completed_usage_unavailable"
+    });
+    expect(secondSettle).toBe(false);
+    expect((await repo.getUsagePeriod(team.teamId))?.estimatedTokensUsed).toBe(ledger1.reservedTokens);
+
+    // Overage reconciliation: actual provider usage exceeds reserved tokens & INR
+    const overTeam = await repo.provisionTeam({ tokenBudget: 1000, budgetInr: 10 });
+    const overApp = createApp({
+      teamRepository: repo,
+      fetchImpl: async () =>
+        okJson("openai/gpt-oss-20b", { prompt_tokens: 50, completion_tokens: 100, total_tokens: 150 })
+    });
+    const overRes = await overApp.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${overTeam.apiKey}` },
+        body: JSON.stringify({
+          model: "groq/openai/gpt-oss-20b",
+          max_completion_tokens: 10,
+          messages: [{ role: "user", content: "hi" }]
+        })
+      },
+      BASE_ENV
+    );
+    expect(overRes.status).toBe(200);
+    const overLedger = (await repo.listUsageLedger(overTeam.teamId))[0]!;
+    expect(overLedger.status).toBe("completed");
+    expect(overLedger.accountingSource).toBe("provider_reported");
+    expect(overLedger.totalTokens).toBe(150);
+    expect(overLedger.overageTokens).toBe(150 - overLedger.reservedTokens);
+    expect(overLedger.overageTokens).toBeGreaterThan(0);
+    expect(Number(overLedger.overageCostInr)).toBeGreaterThan(0);
+    expect((await repo.getUsagePeriod(overTeam.teamId))?.tokensUsed).toBe(150);
+    expect((await repo.getUsagePeriod(overTeam.teamId))?.tokensReserved).toBe(0);
+  });
+
+  it("Finding 2: ENFORCE_INR_BUDGET=false does not block on budget exhaustion even when pricing profiles exist", async () => {
+    const repo = createInMemoryTeamRepo();
+    const tinyBudgetTeam = await repo.provisionTeam({
+      tokenBudget: 10_000,
+      budgetInr: 0.0001,
+      routingPolicy: "cheapest"
+    });
+    const app = createApp({
+      teamRepository: repo,
+      fetchImpl: async () =>
+        okJson("@cf/zai-org/glm-4.7-flash", {
+          prompt_tokens: 10,
+          completion_tokens: 20,
+          total_tokens: 30
+        })
+    });
+
+    // With ENFORCE_INR_BUDGET=false + valid pricing: MUST succeed (200), still use cheapest routing (CF),
+    // and still record estimated INR cost separately!
+    const allowedRes = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tinyBudgetTeam.apiKey}` },
+        body: JSON.stringify({
+          model: "auto",
+          max_completion_tokens: 100,
+          messages: [{ role: "user", content: "hello" }]
+        })
+      },
+      { ...BASE_ENV, ENFORCE_INR_BUDGET: "false" }
+    );
+    expect(allowedRes.status).toBe(200);
+    expect(allowedRes.headers.get("x-tomato-provider")).toBe("cloudflare-workers-ai");
+    const ledger = (await repo.listUsageLedger(tinyBudgetTeam.teamId))[0]!;
+    // (10*0.5 + 20*1.0)/1e6 * 84 = 0.002100 INR
+    expect(ledger.estimatedCostInr).toBe("0.002100");
+
+    // With ENFORCE_INR_BUDGET=true + exact same pricing profiles: MUST reject (429)!
+    const blockedRes = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tinyBudgetTeam.apiKey}` },
+        body: JSON.stringify({
+          model: "auto",
+          max_completion_tokens: 100,
+          messages: [{ role: "user", content: "hello" }]
+        })
+      },
+      { ...BASE_ENV, ENFORCE_INR_BUDGET: "true" }
+    );
+    expect(blockedRes.status).toBe(429);
+    expect(OpenAiErrorEnvelopeSchema.parse(await blockedRes.json()).error.code).toBe(
+      "team_spend_budget_exceeded"
+    );
   });
 });
