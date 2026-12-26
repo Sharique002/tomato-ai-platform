@@ -7,71 +7,65 @@ Tomato AI is an **OpenAI-compatible LLM gateway** for **40 product teams** opera
 - **Edge runtime:** Cloudflare Workers (`compatibility_flags = ["nodejs_compat"]`) + Hono (`apps/gateway`)
 - **Language / tooling:** TypeScript + Node.js 22
 - **Providers:**
-  - `groq` — `openai/gpt-oss-20b` (`https://api.groq.com/openai/v1/chat/completions`, `reasoning_effort: "low"`, `include_reasoning: false`, `max_completion_tokens`)
-  - `cloudflare-workers-ai` — `@cf/zai-org/glm-4.7-flash` (`https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/v1/chat/completions`, `chat_template_kwargs: { enable_thinking: false }`, `max_tokens`, Neuron metering separated into `meta.metering.neurons`)
-- **Database architecture:**
-  - **Local (verified):** PostgreSQL 16 + `pgvector 1.0.0` in `/home/shari/tomato-ai-lab` (`tomato-ai-pgvector` on `127.0.0.1:55432`)
-  - **Remote target:** Neon Free PostgreSQL (unpooled host for migrations and Hyperdrive origin) + Cloudflare Hyperdrive (`HYPERDRIVE` binding) using `node-postgres` (`pg` `^8.23.1`) over TCP
+  - `groq` — `openai/gpt-oss-20b` (`reasoning_effort: "low"`, `include_reasoning: false`, `max_completion_tokens`)
+  - `cloudflare-workers-ai` — `@cf/zai-org/glm-4.7-flash` (`chat_template_kwargs: { enable_thinking: false }`, `max_tokens`, Neuron metering separated into `meta.metering.neurons`)
+- **Database:** Local PostgreSQL 16 + `pgvector 1.0.0` (`/home/shari/tomato-ai-lab`, `127.0.0.1:55432`) with restricted `tomato_app` role and `FORCE ROW LEVEL SECURITY`. Remote target: Neon Free PostgreSQL (unpooled host) + Cloudflare Hyperdrive (not deployed yet).
 
-## Multi-Tenant Request & Security Flow
+## Authoritative Milestone Map (M1–M8)
 
-```text
-Caller (OpenAI-compatible HTTP client with Authorization: Bearer tmt_...)
-  │
-  ▼
-apps/gateway (@tomato-ai/gateway)
-  ├── x-request-id middleware (echoes safe ID or generates UUID)
-  ├── GET  /health                  -> public (no API key required)
-  ├── GET  /api/eval/providers      -> ENABLE_EVAL_ENDPOINTS="true" only -> { providers: ["groq", "cloudflare-workers-ai"] }
-  ├── POST /api/eval/team           -> ENABLE_EVAL_ENDPOINTS="true" only -> creates team + hashed key -> { api_key: "tmt_..." }
-  ├── POST /v1/chat/completions
-  │     1. Extract Bearer token & validate `tmt_` format (401 on missing/malformed/invalid)
-  │     2. SHA-256 hash key via Web Crypto & call `app_authenticate_api_key(key_hash)`
-  │     3. Constant-time digest comparison & active/revoked check (401 on invalid/revoked)
-  │     4. Construct trusted TenantContext from DB only (never trusts client `team_id`)
-  │     5. Validate JSON & ChatCompletionRequestSchema (400 on invalid payload)
-  │     6. Resolve model deterministically (`apps/gateway/src/routing.ts`):
-  │        - Explicit: `groq/<model>`, `cloudflare-workers-ai/<model>`, `openai/gpt-oss-20b`, `@cf/...`
-  │        - `auto` or any unrecognized model name -> team's stored `defaultProvider` / `routingPolicy`
-  │     7. Dispatch to Groq or Cloudflare adapter (non-stream JSON or incremental SSE)
-  │     8. Echo `x-request-id`, `x-tomato-provider`, `x-tomato-routing-mode`
-  ├── GET  /v1/models               -> 501 not_implemented_error
-  └── POST /v1/embeddings           -> 501 not_implemented_error
-```
-
-## Database Schema & Row-Level Security (`packages/db`)
-
-Migration `0001_teams_and_api_keys.sql` creates:
-- `schema_migrations` (`version`, `applied_at`) — inaccessible to the app role.
-- `teams` (`id UUID`, `name`, `rpm_limit`, `budget_inr NUMERIC(14,4)`, `blocked_topics TEXT[]`, `routing_policy`, `default_provider`, `created_at`, `updated_at`).
-- `api_keys` (`id UUID`, `team_id UUID FK`, `key_hash TEXT UNIQUE CHECK (~ '^[0-9a-f]{64}$')`, `key_prefix`, `active`, `created_at`, `last_used_at`, `revoked_at`, revoked/inactive CHECK constraint).
-
-Security model:
-- **Restricted application role (`tomato_app`):** `LOGIN`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, `NOBYPASSRLS`. Has no direct `INSERT`/`DELETE` on `teams` or `api_keys` and no access to `schema_migrations`.
-- **`ENABLE` + `FORCE ROW LEVEL SECURITY`:** Enforced on both `teams` and `api_keys`. Policies require `id` / `team_id = NULLIF(current_setting('app.current_team_id', true), '')::uuid`. Unset context yields zero rows.
-- **Transaction pooling safety (Hyperdrive & `pg.Pool`):** All tenant-scoped queries run inside `withTenantTransaction()`, which issues `BEGIN`, `SELECT set_config('app.current_team_id', $1, true)` (`is_local = true`), executes queries, and `COMMIT`/`ROLLBACK`. PostgreSQL resets the setting automatically when the transaction ends, preventing cross-tenant context leakage across pooled connections.
-- **Per-operation Worker client (`createPgClientRunner`):** Opens a fresh `pg.Client` against `env.HYPERDRIVE.connectionString` (or `env.DATABASE_URL` locally) and closes it in `finally`, avoiding cross-request socket errors inside Cloudflare Worker isolates.
-- **Narrowly scoped `SECURITY DEFINER` entry points** (owned by migration owner, `SET search_path = public, pg_temp`, `REVOKE ALL FROM PUBLIC`, `GRANT EXECUTE` to `tomato_app` only):
-  - `app_authenticate_api_key(p_key_hash)` — exact 64-char SHA-256 lookup only; updates `last_used_at` for active unrevoked keys.
-  - `app_provision_team_with_key(...)` — atomic team + hashed key creation; stores only SHA-256 hash and short non-secret prefix.
-
-## Hyperdrive & Neon Deployment Notes
-
-1. Create a dedicated restricted role in Neon Free PostgreSQL (never connect the Worker as the Neon owner/superuser).
-2. Run `npm run db:migrate` against Neon's **direct unpooled** connection string (never through Hyperdrive).
-3. Run `wrangler hyperdrive create` with Neon's **unpooled** host (no `-pooler` suffix) so Hyperdrive owns transaction pooling.
-4. For local `wrangler dev`, supply `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE` via untracked `.dev.vars` or shell env — never commit credentials into `wrangler.toml`.
-5. Note: In Cloudflare Workers, `node-postgres` (`pg` `8.16.3+`; this repo uses `8.23.1`) requires `compatibility_flags = ["nodejs_compat"]` (already enabled in `apps/gateway/wrangler.toml`). Do not use `@neondatabase/serverless` with Hyperdrive because Hyperdrive requires TCP.
-
-## Mandatory Requirements M1–M8 Overview
-
-| ID | Capability Area | Status |
+| Milestone | Actual Scope | Status |
 |---|---|---|
-| **M1** | OpenAI-compatible gateway, streaming, tool calling, persistent team provisioning & API-key auth | `IMPLEMENTED` / `TESTED` (local PG + mocked providers); pending `LIVE_VERIFIED` through gateway with real Groq/Cloudflare credentials |
-| **M2** | Intelligent routing (`cheapest`, `fastest`, `best_quality`), retries, circuit breakers & fallback | Not started (schema stores `routing_policy` and `default_provider`; `auto` routes deterministically via `default_provider`) |
-| **M3** | Per-team rate limiting (`rpm_limit`) & concurrency controls | Not started (`rpm_limit` stored & returned in trusted `TenantContext`) |
-| **M4** | Tenant-isolated semantic caching (`pgvector`) | Not started (Phase 00-B local `pgvector 1.0.0` lab ready) |
-| **M5** | Usage metering, Neurons tracking & INR budgets (`budget_inr`) | Not started (`budget_inr` stored as `NUMERIC(14,4)`; adapter separates `meta.metering.neurons`) |
-| **M6** | Content/topic policy enforcement (`blocked_topics`) & guardrails | Not started (`blocked_topics` stored & returned in trusted `TenantContext`) |
-| **M7** | Observability, audit logging & prompt evaluation harness | Not started (`x-request-id` and feature-flagged `/api/eval/*` hooks implemented) |
-| **M8** | Admin dashboard & self-service team management | Not started |
+| **M1** | Gateway, provider integration, streaming, tools and team API keys | Locally verified (Neon/Hyperdrive pending) |
+| **M2** | Routing, fallback, retries, circuit breakers and chaos | Implemented & mock-tested (Phase 03) |
+| **M3** | Team budgets, token limits and RPM limits | Not started |
+| **M4** | Tenant-isolated semantic cache | Not started |
+| **M5** | PII redaction, blocked topics and JSON Schema guardrails | Not started |
+| **M6** | Prompt registry, datasets, evaluations and promotion | Not started |
+| **M7** | Tracing, metrics, dashboard and spend visibility | Not started |
+| **M8** | Refund-resolution reference agent | Not started |
+
+## Phase 03 (M2) Routing & Resilience Engine (`packages/providers/src/resilience/`)
+
+### Explicit vs Policy-Driven Resolution (`apps/gateway/src/routing.ts`)
+- **Explicit models** (`groq/<model>`, `cloudflare-workers-ai/<model>`, `openai/gpt-oss-20b`, `@cf/...`): single candidate — never silently switches model or provider.
+- **Policy-driven requests** (`model: "auto"` or any unrecognized alias): ranks both eligible providers (`groq` with `openai/gpt-oss-20b`, `cloudflare-workers-ai` with `@cf/zai-org/glm-4.7-flash`) using the authenticated team's stored `routingPolicy`:
+  - **`cheapest`**: estimates `(inputTokens * inputCostPerMillionUsd + outputTokens * outputCostPerMillionUsd) / 1_000_000` using configurable `ProviderCostProfile` metadata (kept separate from real billing). **No financial rates are invented by default**; when cost profiles are missing for any candidate, it preserves the team's `defaultProvider` first and then follows the deterministic fallback order `["groq", "cloudflare-workers-ai"]`.
+  - **`fastest`**: uses an isolate-local EWMA latency estimator (`alpha = 0.3` default) updated strictly from successful upstream responses (never from failed, cancelled, or chaos calls). On cold start (when EWMA samples are missing), it preserves the team's `defaultProvider` first and then follows `["groq", "cloudflare-workers-ai"]`.
+  - **`best_quality`**: uses configurable provisional rankings (`groq`: rank `2`, `cloudflare-workers-ai`: rank `1`) explicitly labeled `provisional_configured_ranking` — **not** measured benchmark results — until M6 evaluation data exists.
+  - **`balanced`**: weighted sum of normalized `[0, 1]` scores (`cost: 0.35`, `latency: 0.35`, `quality: 0.30`). Missing cost or latency metadata contributes a neutral `0.5` rather than fabricated numbers. Deterministic tie-breaker prefers `teamPolicy.defaultProvider`, then `["groq", "cloudflare-workers-ai"]`.
+
+### Retries, Backoff & Fallback (`retry.ts`)
+- Retries **only transient failures**: HTTP `429`, `5xx` (`502`/`503`), timeouts (`504`), network errors, and empty streams.
+- **Never retries** permanent failures (`400`/`422`, `401`/`403`, `404`, `503 provider_not_configured`, `499 client_cancelled`, `501`, or `chaos_injected_failure`).
+- Defaults: `maxAttempts: 2`, `baseDelayMs: 150`, `maxDelayMs: 2000`, `jitterRatio: 0.2`, `maxRetryAfterMs: 5000` (honors numeric `Retry-After` capped at `5000ms`).
+- `client_cancelled` and `provider_invalid_request` stop fallback immediately; exhausted transient failures, `provider_auth_error`, `provider_not_configured`, open breakers, and chaos injections advance to the next eligible candidate on policy-driven requests.
+- Clock/sleeper/random are injectable for deterministic mocked tests.
+
+### Provider Circuit Breaker (`circuit-breaker.ts`)
+- States: `CLOSED` -> `OPEN` (after `failureThreshold` consecutive eligible failures, default `3`) -> `HALF_OPEN` (after `cooldownMs`, default `30000ms`, allowing `1` recovery probe) -> `CLOSED` on probe success or back to `OPEN` on probe failure.
+- Eligible breaker failures: `429`, `502`/`503` upstream errors, `504` timeouts, network failures. Ignored: chaos-injected failures, client cancellations, permanent `400`/`401`/`403`/`404`, and `provider_not_configured`.
+- If a `HALF_OPEN` probe exits without a genuine result (e.g., cancellation or chaos), `releaseProbeWithoutResult()` frees the probe slot so the breaker cannot stall.
+- **Deployment limitation:** This in-memory breaker (and EWMA latency tracker) is **isolate-local** inside Cloudflare Workers — it is not globally coordinated across edge PoPs. No paid distributed store or DB migration is added in Phase 03.
+
+### Exact Chaos Header (`chaos.ts`)
+- Header: `X-Tomato-Chaos: fail-provider=<provider-name>`
+- Accepted names match `GET /api/eval/providers` exactly: `groq`, `cloudflare-workers-ai`. Any empty, malformed, or unknown provider returns `400 invalid_chaos_header`.
+- Request-scoped only: never contacts the real provider, never increments circuit-breaker failures, never updates EWMA latency, never affects subsequent requests.
+
+### Streaming Semantics (`sse.ts` + `retry.ts`)
+- Pre-first-event HTTP or SSE error triggers bounded retry/fallback cleanly before any bytes commit to the client.
+- Once the first valid SSE event commits, **no provider switch or replay occurs**. Mid-stream errors emit a sanitized OpenAI error SSE event and close cleanly without `[DONE]`.
+
+### Diagnostic Response Headers
+- `x-request-id`
+- `x-tomato-provider` (actual provider that served the response)
+- `x-tomato-model` (actual model that served the response)
+- `x-tomato-routing-mode` (`explicit` | `team_policy`)
+- `x-tomato-routing-policy` (`cheapest` | `fastest` | `best_quality` | `balanced` for policy-driven requests)
+- `x-tomato-fallback-count`
+- `x-tomato-retry-count`
+
+## Database & RLS (Preserved from Phase 02B)
+
+- Migration `0001_teams_and_api_keys.sql` with `teams`, `api_keys`, `schema_migrations`, `ENABLE` + `FORCE ROW LEVEL SECURITY`, restricted `tomato_app` role (`NOSUPERUSER`, `NOBYPASSRLS`), transaction-local `set_config('app.current_team_id', $1, true)`, and narrowly scoped `SECURITY DEFINER` helpers (`app_authenticate_api_key`, `app_provision_team_with_key`).
+- Hyperdrive target: `node-postgres` (`pg@8.23.1`) over TCP with `nodejs_compat` and Neon's unpooled origin host; local Wrangler overrides stay in untracked `.dev.vars`.

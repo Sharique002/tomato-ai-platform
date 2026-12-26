@@ -20,16 +20,26 @@ import {
   type TeamRepository
 } from "@tomato-ai/db";
 import {
+  CHAOS_HEADER_NAME,
   CLOUDFLARE_DEFAULT_CHAT_MODEL,
+  DEFAULT_RETRY_POLICY,
   GROQ_DEFAULT_MODEL,
   ProviderAdapterError,
+  ProviderCircuitBreaker,
+  ProviderLatencyTracker,
   ProviderRegistry,
   createCloudflareWorkersAiAdapter,
   createGroqAdapter,
-  isLlmProviderAdapter
+  executeChatWithResilience,
+  executeStreamWithResilience,
+  parseChaosHeader,
+  type RetryPolicyConfig,
+  type RoutingEngineConfig,
+  type SleepFn
 } from "@tomato-ai/providers";
 import {
   isEvalEndpointsEnabled,
+  resolveBoundedInt,
   resolveDatabaseConnectionString,
   resolveGatewayEnvironment,
   resolveTimeoutMs,
@@ -37,7 +47,7 @@ import {
   type GatewayHonoEnv
 } from "./env";
 import { REQUEST_ID_HEADER, requestIdMiddleware } from "./middleware/request-id";
-import { resolveModelForTeam } from "./routing";
+import { buildCandidatePlan } from "./routing";
 
 export const DEFAULT_SERVICE_VERSION = "0.1.0";
 
@@ -55,25 +65,35 @@ export const IMPLEMENTED_CAPABILITIES = [
   "team-auth-and-api-keys",
   "persistent-team-provisioning",
   "tenant-isolation-rls",
-  "team-policy-auto-model-routing"
+  "intelligent-routing-policies",
+  "automatic-provider-fallback",
+  "bounded-retries-and-backoff",
+  "provider-circuit-breaker",
+  "chaos-failure-injection"
 ] as const;
 
 export const NOT_IMPLEMENTED_CAPABILITIES = [
-  "rate-limiting-and-quotas",
-  "provider-routing-and-fallback",
-  "circuit-breaker-and-retries",
-  "embeddings-endpoint",
-  "models-endpoint",
+  "team-budgets-and-token-limits",
+  "rpm-rate-limiting",
   "semantic-cache-pgvector",
-  "usage-metering-and-billing",
-  "prompt-evaluation",
-  "admin-dashboard"
+  "pii-redaction-and-guardrails",
+  "prompt-registry-and-evaluations",
+  "tracing-dashboard-and-spend",
+  "refund-resolution-agent",
+  "embeddings-endpoint",
+  "models-endpoint"
 ] as const;
 
 export interface CreateAppOptions {
   registry?: ProviderRegistry;
   fetchImpl?: typeof fetch;
   teamRepository?: TeamRepository;
+  circuitBreaker?: ProviderCircuitBreaker;
+  latencyTracker?: ProviderLatencyTracker;
+  routingConfig?: RoutingEngineConfig;
+  retryPolicy?: Partial<RetryPolicyConfig>;
+  sleep?: SleepFn;
+  random?: () => number;
 }
 
 export function createDefaultProviderRegistry(
@@ -135,6 +155,20 @@ function asHttpStatus(status: number): ContentfulStatusCode {
 export function createApp(options: CreateAppOptions = {}) {
   const app = new Hono<GatewayHonoEnv>();
 
+  // Isolate-local defaults (one instance per createApp(), isolating tests cleanly).
+  let defaultCircuitBreaker = options.circuitBreaker;
+  const defaultLatencyTracker = options.latencyTracker ?? new ProviderLatencyTracker();
+
+  const getCircuitBreaker = (env: GatewayBindings): ProviderCircuitBreaker => {
+    if (!defaultCircuitBreaker) {
+      defaultCircuitBreaker = new ProviderCircuitBreaker({
+        failureThreshold: resolveBoundedInt(env.CIRCUIT_BREAKER_THRESHOLD, 3, 1, 20),
+        cooldownMs: resolveBoundedInt(env.CIRCUIT_BREAKER_COOLDOWN_MS, 30_000, 100, 300_000)
+      });
+    }
+    return defaultCircuitBreaker;
+  };
+
   const getRegistry = (env: GatewayBindings): ProviderRegistry =>
     options.registry ?? createDefaultProviderRegistry(env, options.fetchImpl);
 
@@ -159,7 +193,7 @@ export function createApp(options: CreateAppOptions = {}) {
     return c.json({
       service: "tomato-ai-gateway",
       version,
-      status: "phase_02b_multi_tenant_auth_gateway",
+      status: "phase_03_routing_and_resilience",
       databaseConfigured: Boolean(
         options.teamRepository || resolveDatabaseConnectionString(env)
       ),
@@ -171,12 +205,13 @@ export function createApp(options: CreateAppOptions = {}) {
         configured:
           adapter.id === "groq"
             ? Boolean(env.GROQ_API_KEY)
-            : Boolean(env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN)
+            : Boolean(env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN),
+        circuitState: getCircuitBreaker(env).getSnapshot(adapter.id).state
       })),
       endpoints: {
         health: "GET /health (public)",
         chatCompletions:
-          "POST /v1/chat/completions (Bearer API key required; streaming SSE + tool calling + auto model routing)",
+          "POST /v1/chat/completions (Bearer API key required; M2 routing, fallback, retries, breaker, chaos)",
         models: "GET /v1/models (501 not implemented)",
         embeddings: "POST /v1/embeddings (501 not implemented)",
         evalProviders: "GET /api/eval/providers (requires ENABLE_EVAL_ENDPOINTS=true)",
@@ -317,7 +352,7 @@ export function createApp(options: CreateAppOptions = {}) {
     const env = c.env ?? {};
     const requestId = c.get("requestId");
 
-    // Authenticate Bearer API key before processing protected payloads.
+    // 1. Authenticate Bearer API key before processing protected payloads.
     const bearer = extractBearerToken(c.req.header("authorization"));
     if (bearer.status === "missing") {
       return c.json(
@@ -398,7 +433,20 @@ export function createApp(options: CreateAppOptions = {}) {
       );
     }
 
-    // Build trusted TenantContext strictly from database lookup — never client input.
+    // 2. Parse optional X-Tomato-Chaos directive deterministically (request-scoped only).
+    const chaosDirective = parseChaosHeader(c.req.header(CHAOS_HEADER_NAME));
+    if ("invalidReason" in chaosDirective) {
+      return c.json(
+        createOpenAiError(
+          chaosDirective.invalidReason,
+          "invalid_request_error",
+          "invalid_chaos_header"
+        ),
+        400
+      );
+    }
+
+    // 3. Build trusted TenantContext strictly from database lookup.
     const tenant: TenantContext = {
       teamId: authResult.teamId,
       apiKeyId: authResult.apiKeyId,
@@ -406,6 +454,7 @@ export function createApp(options: CreateAppOptions = {}) {
       policy: authResult.policy
     };
 
+    // 4. Validate request JSON & OpenAI schema.
     let body: unknown;
     try {
       body = await c.req.json();
@@ -438,17 +487,20 @@ export function createApp(options: CreateAppOptions = {}) {
       );
     }
 
-    const resolved = resolveModelForTeam(
-      parsed.data.model,
-      authResult.policy,
-      {
+    // 5. Build deterministic candidate plan (explicit single candidate or policy-ranked list).
+    const plan = buildCandidatePlan({
+      request: parsed.data,
+      teamPolicy: authResult.policy,
+      options: {
         groqDefaultModel: env.GROQ_MODEL || GROQ_DEFAULT_MODEL,
         cloudflareDefaultModel:
           env.CLOUDFLARE_WORKERS_AI_MODEL || CLOUDFLARE_DEFAULT_CHAT_MODEL
-      }
-    );
+      },
+      latencyTracker: defaultLatencyTracker,
+      routingConfig: options.routingConfig
+    });
 
-    if (!resolved) {
+    if (!plan) {
       return c.json(
         createOpenAiError(
           `Invalid model identifier "${parsed.data.model}".`,
@@ -461,17 +513,16 @@ export function createApp(options: CreateAppOptions = {}) {
     }
 
     const registry = getRegistry(env);
-    const adapter = registry.get(resolved.provider);
-    if (!adapter || !isLlmProviderAdapter(adapter)) {
-      return c.json(
-        createOpenAiError(
-          `Provider "${resolved.provider}" is not registered for chat completions.`,
-          "provider_error",
-          "provider_not_available"
-        ),
-        503
-      );
-    }
+    const retryPolicy: Partial<RetryPolicyConfig> = {
+      ...DEFAULT_RETRY_POLICY,
+      maxAttempts: resolveBoundedInt(
+        env.RETRY_MAX_ATTEMPTS,
+        options.retryPolicy?.maxAttempts ?? DEFAULT_RETRY_POLICY.maxAttempts,
+        1,
+        5
+      ),
+      ...options.retryPolicy
+    };
 
     const requestContext = {
       tenant,
@@ -479,35 +530,55 @@ export function createApp(options: CreateAppOptions = {}) {
       timeoutMs: resolveTimeoutMs(env.PROVIDER_TIMEOUT_MS)
     };
 
-    const upstreamRequest = {
-      ...parsed.data,
-      model: resolved.model
+    const commonExecOptions = {
+      candidates: plan.candidates,
+      registry,
+      request: parsed.data,
+      context: requestContext,
+      chaosFailProvider: chaosDirective.active
+        ? chaosDirective.failProvider
+        : undefined,
+      circuitBreaker: getCircuitBreaker(env),
+      latencyTracker: defaultLatencyTracker,
+      retryPolicy,
+      sleep: options.sleep,
+      random: options.random
     };
 
     try {
       if (parsed.data.stream) {
-        const result = await adapter.chatCompletionStream(
-          upstreamRequest,
-          requestContext
-        );
-        return new Response(result.stream, {
-          status: 200,
-          headers: {
-            "content-type": "text/event-stream; charset=utf-8",
-            "cache-control": "no-cache, no-transform",
-            [REQUEST_ID_HEADER]: requestId,
-            "x-tomato-provider": resolved.provider,
-            "x-tomato-routing-mode": resolved.resolvedBy
-          }
-        });
+        const { result, diagnostics } =
+          await executeStreamWithResilience(commonExecOptions);
+
+        const headers: Record<string, string> = {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          [REQUEST_ID_HEADER]: requestId,
+          "x-tomato-provider": diagnostics.provider,
+          "x-tomato-model": diagnostics.model,
+          "x-tomato-routing-mode": plan.mode,
+          "x-tomato-fallback-count": String(diagnostics.fallbackCount),
+          "x-tomato-retry-count": String(diagnostics.retryCount)
+        };
+        if (plan.routingPolicy) {
+          headers["x-tomato-routing-policy"] = plan.routingPolicy;
+        }
+
+        return new Response(result.stream, { status: 200, headers });
       }
 
-      const result = await adapter.chatCompletion(
-        upstreamRequest,
-        requestContext
-      );
-      c.header("x-tomato-provider", resolved.provider);
-      c.header("x-tomato-routing-mode", resolved.resolvedBy);
+      const { result, diagnostics } =
+        await executeChatWithResilience(commonExecOptions);
+
+      c.header("x-tomato-provider", diagnostics.provider);
+      c.header("x-tomato-model", diagnostics.model);
+      c.header("x-tomato-routing-mode", plan.mode);
+      c.header("x-tomato-fallback-count", String(diagnostics.fallbackCount));
+      c.header("x-tomato-retry-count", String(diagnostics.retryCount));
+      if (plan.routingPolicy) {
+        c.header("x-tomato-routing-policy", plan.routingPolicy);
+      }
+
       return c.json(result.data, 200);
     } catch (err) {
       if (err instanceof ProviderAdapterError) {
@@ -515,7 +586,10 @@ export function createApp(options: CreateAppOptions = {}) {
           c.header("retry-after", String(err.retryAfterSeconds));
         }
         c.header("x-tomato-provider", err.provider);
-        c.header("x-tomato-routing-mode", resolved.resolvedBy);
+        c.header("x-tomato-routing-mode", plan.mode);
+        if (plan.routingPolicy) {
+          c.header("x-tomato-routing-policy", plan.routingPolicy);
+        }
         return c.json(
           createOpenAiError(err.message, err.errorType, err.code),
           asHttpStatus(err.statusCode)

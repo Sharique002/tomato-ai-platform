@@ -1,36 +1,25 @@
 # Tomato AI Platform
 
-OpenAI-compatible LLM gateway for **40 product teams**, built for a **₹0 development budget** using Node.js 22, TypeScript, Hono, Cloudflare Workers, Groq, Cloudflare Workers AI, and PostgreSQL 16 + pgvector (local lab now; Neon Free + Cloudflare Hyperdrive target for remote deployment).
+OpenAI-compatible LLM gateway for **40 product teams**, built for a **₹0 development budget** using Node.js 22, TypeScript, Hono, Cloudflare Workers, Groq (`openai/gpt-oss-20b`), Cloudflare Workers AI (`@cf/zai-org/glm-4.7-flash`), and PostgreSQL 16 + pgvector (local lab now; Neon Free + Cloudflare Hyperdrive pending remote deployment).
 
-> **Current Phase: Phase 02B — Multi-Tenant Authentication, RLS & Provisioning**
-> Per-team API-key authentication (`tmt_<secret>`, SHA-256 hashed), restricted-role PostgreSQL Row-Level Security (`tomato_app`, `FORCE ROW LEVEL SECURITY`), `POST /api/eval/team`, `GET /api/eval/providers`, and team-policy `model: "auto"` resolution are implemented and **verified against the real local PostgreSQL 16 database**.
-> **M1 Gate Status: Pending Live Gateway Provider Verification** — live Groq (`openai/gpt-oss-20b`) and Cloudflare Workers AI (`@cf/zai-org/glm-4.7-flash`) end-to-end verification through the authenticated gateway requires local free-tier provider credentials (`RUN_LIVE_PROVIDER_TESTS=true npm run test:live`).
+> **Current Phase: Phase 03 — Intelligent Routing & Resilience (M2)**
+> **M1** is **locally verified** (35 unit/contract tests, 2 PostgreSQL RLS integration tests, and 2 live gateway provider tests covering normal responses, SSE streaming, and tool calling). Public Neon/Hyperdrive deployment remains pending.
+> **M2** adds policy-driven routing (`cheapest`, `fastest`, `best_quality`, `balanced`), bounded retries with exponential backoff + jitter + `Retry-After`, isolate-local provider circuit breakers, automatic cross-provider fallback, and `X-Tomato-Chaos: fail-provider=<provider-name>`.
 
-## Repository Structure
+## Milestone Roadmap (M1–M8)
 
-```text
-.
-├── .github/workflows/ci.yml      # GitHub Actions CI (typecheck + unit/contract tests)
-├── apps/
-│   └── gateway/                  # Hono Cloudflare Worker (@tomato-ai/gateway)
-├── docs/
-│   └── STATUS.md                 # Exact IMPLEMENTED / TESTED / LIVE_VERIFIED matrix
-├── packages/
-│   ├── contracts/                # Shared Zod v4 schemas & TS types (@tomato-ai/contracts)
-│   ├── db/                       # Migrations, Web Crypto keys, pg/Hyperdrive repo (@tomato-ai/db)
-│   └── providers/                # Groq & Cloudflare Workers AI adapters (@tomato-ai/providers)
-├── scripts/
-│   ├── db-migrate.mjs            # Versioned direct SQL migration runner
-│   └── db-provision-app-role.mjs # Idempotent restricted non-owner role provisioning
-├── tests/
-│   ├── integration/              # Real PostgreSQL 16 RLS tests (`npm run test:pg`)
-│   └── live/                     # Opt-in live provider tests (`npm run test:live`)
-├── .env.example                  # Redacted local env template (no secrets)
-├── ARCHITECTURE.md               # System architecture, RLS, Hyperdrive/Neon & M1–M8 roadmap
-├── DEVELOPMENT.md                # Setup, migrations, RLS role, live testing & DB lab preservation
-├── vitest.pg.config.ts           # PostgreSQL RLS integration test config
-└── vitest.live.config.ts         # Opt-in live provider test config
-```
+| Milestone | Scope | Status |
+|---|---|---|
+| **M1** | Gateway, provider integration, streaming, tools and team API keys | Locally verified (public Neon/Hyperdrive pending) |
+| **M2** | Routing, fallback, retries, circuit breakers and chaos | Implemented & mock-tested (Phase 03) |
+| **M3** | Team budgets, token limits and RPM limits | Not started |
+| **M4** | Tenant-isolated semantic cache | Not started (Phase 00-B `pgvector` lab ready) |
+| **M5** | PII redaction, blocked topics and JSON Schema guardrails | Not started |
+| **M6** | Prompt registry, datasets, evaluations and promotion | Not started |
+| **M7** | Tracing, metrics, dashboard and spend visibility | Not started |
+| **M8** | Refund-resolution reference agent | Not started |
+
+See [docs/STATUS.md](docs/STATUS.md) for detailed evidence and [ARCHITECTURE.md](ARCHITECTURE.md) for routing weights, circuit-breaker behavior, and limitations.
 
 ## Quickstart
 
@@ -43,4 +32,4 @@ npm run test
 npm run check:gateway-bundle
 ```
 
-See [DEVELOPMENT.md](DEVELOPMENT.md) for local database migrations, restricted `tomato_app` setup, Hyperdrive/Neon configuration, and opt-in live provider tests. See [docs/STATUS.md](docs/STATUS.md) for exact M1 verification status.
+See [DEVELOPMENT.md](DEVELOPMENT.md) for local PostgreSQL setup (`tomato-ai-pgvector` in `/home/shari/tomato-ai-lab`), `npm run test:pg`, and opt-in live tests (`npm run test:live`).

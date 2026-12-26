@@ -173,7 +173,7 @@ describe("@tomato-ai/gateway contract tests (Phase 02A + 02B)", () => {
     expect(parsed.status).toBe("ok");
     expect(parsed.capabilities.implemented).toContain("team-auth-and-api-keys");
     expect(parsed.capabilities.implemented).toContain("tenant-isolation-rls");
-    expect(parsed.capabilities.notImplemented).toContain("rate-limiting-and-quotas");
+    expect(parsed.capabilities.notImplemented).toContain("rpm-rate-limiting");
   });
 
   it("propagates safe x-request-id and replaces unsafe values", async () => {

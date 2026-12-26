@@ -19,6 +19,9 @@ export interface GatewayBindings {
   CLOUDFLARE_AI_BASE_URL?: string;
   CLOUDFLARE_WORKERS_AI_MODEL?: string;
   PROVIDER_TIMEOUT_MS?: string;
+  RETRY_MAX_ATTEMPTS?: string;
+  CIRCUIT_BREAKER_THRESHOLD?: string;
+  CIRCUIT_BREAKER_COOLDOWN_MS?: string;
   AI?: WorkersAiBinding;
 }
 
@@ -49,15 +52,24 @@ export function isEvalEndpointsEnabled(raw: string | undefined): boolean {
   return raw === "true";
 }
 
-export function resolveTimeoutMs(raw: string | undefined): number {
+export function resolveBoundedInt(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number
+): number {
   if (!raw) {
-    return 30_000;
+    return fallback;
   }
   const parsed = Number(raw);
-  if (Number.isInteger(parsed) && parsed > 0 && parsed <= 120_000) {
+  if (Number.isInteger(parsed) && parsed >= min && parsed <= max) {
     return parsed;
   }
-  return 30_000;
+  return fallback;
+}
+
+export function resolveTimeoutMs(raw: string | undefined): number {
+  return resolveBoundedInt(raw, 30_000, 1, 120_000);
 }
 
 export function resolveDatabaseConnectionString(

@@ -1,7 +1,17 @@
-import type { ProviderId, RoutingPolicy, TeamPolicy } from "@tomato-ai/contracts";
+import type {
+  ChatCompletionRequest,
+  ProviderId,
+  RoutingPolicy,
+  TeamPolicy
+} from "@tomato-ai/contracts";
 import {
   CLOUDFLARE_DEFAULT_CHAT_MODEL,
-  GROQ_DEFAULT_MODEL
+  GROQ_DEFAULT_MODEL,
+  rankPolicyCandidates,
+  type ProviderLatencyTracker,
+  type ProviderModelCandidate,
+  type RoutingDecision,
+  type RoutingEngineConfig
 } from "@tomato-ai/providers";
 
 export interface ResolvedProviderModel {
@@ -10,6 +20,13 @@ export interface ResolvedProviderModel {
   readonly requestedModel: string;
   readonly resolvedBy: "explicit" | "team_policy";
   readonly routingPolicy?: RoutingPolicy;
+}
+
+export interface CandidateRoutingPlan {
+  readonly mode: "explicit" | "team_policy";
+  readonly routingPolicy?: RoutingPolicy;
+  readonly candidates: ProviderModelCandidate[];
+  readonly decision?: RoutingDecision;
 }
 
 export interface ModelResolutionOptions {
@@ -80,11 +97,7 @@ export function resolveProviderAndModel(
 }
 
 /**
- * Resolves a requested model using explicit provider/model rules first, and
- * falls back deterministically to the authenticated team's stored routing
- * policy/default provider for `"auto"` or any unrecognized model name.
- *
- * Does NOT invent price, latency, or quality measurements (prepared for M2).
+ * Single-provider compatibility wrapper preserved from Phase 02B.
  */
 export function resolveModelForTeam(
   requestedModel: string,
@@ -92,12 +105,7 @@ export function resolveModelForTeam(
   options: ModelResolutionOptions = {}
 ): ResolvedProviderModel | null {
   const trimmed = requestedModel.trim();
-  if (!trimmed) {
-    return null;
-  }
-
-  // Reject malformed explicit provider prefixes like "groq/" or "cloudflare-workers-ai/".
-  if (trimmed === "groq/" || trimmed === "cloudflare-workers-ai/") {
+  if (!trimmed || trimmed === "groq/" || trimmed === "cloudflare-workers-ai/") {
     return null;
   }
 
@@ -109,15 +117,67 @@ export function resolveModelForTeam(
   const groqDefault = options.groqDefaultModel ?? GROQ_DEFAULT_MODEL;
   const cfDefault =
     options.cloudflareDefaultModel ?? CLOUDFLARE_DEFAULT_CHAT_MODEL;
-
   const provider = teamPolicy.defaultProvider;
-  const model = provider === "groq" ? groqDefault : cfDefault;
 
   return {
     provider,
-    model,
+    model: provider === "groq" ? groqDefault : cfDefault,
     requestedModel,
     resolvedBy: "team_policy",
     routingPolicy: teamPolicy.routingPolicy
+  };
+}
+
+/**
+ * Builds the ordered candidate list for Phase 03 M2 routing & fallback:
+ * - Explicit model selections keep single-candidate semantics (no silent model switch).
+ * - `"auto"` and unrecognized aliases rank all eligible providers using the
+ *   authenticated team's stored `routingPolicy` (`cheapest`, `fastest`,
+ *   `best_quality`, `balanced`).
+ */
+export function buildCandidatePlan(params: {
+  request: ChatCompletionRequest;
+  teamPolicy: Pick<TeamPolicy, "routingPolicy" | "defaultProvider">;
+  options?: ModelResolutionOptions;
+  latencyTracker?: ProviderLatencyTracker;
+  routingConfig?: RoutingEngineConfig;
+}): CandidateRoutingPlan | null {
+  const { request, teamPolicy, options = {}, latencyTracker, routingConfig } = params;
+  const trimmed = request.model.trim();
+  if (!trimmed || trimmed === "groq/" || trimmed === "cloudflare-workers-ai/") {
+    return null;
+  }
+
+  const explicit = resolveProviderAndModel(trimmed, options);
+  if (explicit) {
+    return {
+      mode: "explicit",
+      candidates: [{ provider: explicit.provider, model: explicit.model }]
+    };
+  }
+
+  const groqDefault = options.groqDefaultModel ?? GROQ_DEFAULT_MODEL;
+  const cfDefault =
+    options.cloudflareDefaultModel ?? CLOUDFLARE_DEFAULT_CHAT_MODEL;
+
+  const available: ProviderModelCandidate[] = [
+    { provider: "groq", model: groqDefault },
+    { provider: "cloudflare-workers-ai", model: cfDefault }
+  ];
+
+  const decision = rankPolicyCandidates({
+    policy: teamPolicy.routingPolicy,
+    defaultProvider: teamPolicy.defaultProvider,
+    available,
+    request,
+    latencyTracker,
+    config: routingConfig
+  });
+
+  return {
+    mode: "team_policy",
+    routingPolicy: teamPolicy.routingPolicy,
+    candidates: decision.candidates,
+    decision
   };
 }

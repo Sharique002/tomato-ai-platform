@@ -1,29 +1,50 @@
-# Tomato AI — Status & M1 Acceptance Matrix
+# Tomato AI — Status & Milestone Acceptance Matrix
 
-**Last Updated:** 2026-12-26 (Phase 02B)
-**Budget:** ₹0 local development only
-**Status Taxonomy:** `IMPLEMENTED` · `TESTED` · `LIVE_VERIFIED`
+**Last Updated:** 2026-12-26 (Phase 03 / M2)
+**Budget:** ₹0 local development only (no paid providers, plans, or infrastructure)
 
-## M1 Acceptance Matrix
+## M1 — Gateway, Provider Integration, Streaming, Tools & Team API Keys
+
+**Status: LOCALLY VERIFIED** *(public Neon Free + Cloudflare Hyperdrive deployment pending)*
+
+Evidence recorded prior to Phase 03:
+- **35 unit/contract tests** passed (Vitest, mocked `fetch` / in-memory repo).
+- **2 real PostgreSQL 16 integration tests** passed as restricted `tomato_app` role (`FORCE ROW LEVEL SECURITY`, pooled connection reuse isolation, hash-only storage, revocation).
+- **2 live gateway provider tests** passed (`npm run test:live`: 2 passed, 0 failed, 0 skipped):
+  - Groq (`openai/gpt-oss-20b`): normal response, SSE streaming, tool calling.
+  - Cloudflare Workers AI (`@cf/zai-org/glm-4.7-flash`): normal response, SSE streaming, tool calling.
+
+Pending remote deployment item (not claimed as deployed):
+- Public Neon Free PostgreSQL + Cloudflare Hyperdrive creation and Worker deployment.
+
+## M2 — Routing, Fallback, Retries, Circuit Breakers & Chaos
 
 | Requirement | Status | Evidence |
 |---|---|---|
-| Local PostgreSQL 16 + `pgvector 1.0.0` lab | `LIVE_VERIFIED` | Phase 00-B `tomato-ai-pgvector` (`127.0.0.1:55432`, volume `tomato_ai_pgdata`) |
-| Versioned SQL migration (`teams`, `api_keys`, indexes, constraints, `NUMERIC(14,4)`) | `LIVE_VERIFIED` | `0001_teams_and_api_keys.sql` applied & idempotency re-verified on local PostgreSQL 16 |
-| Restricted non-owner DB role (`tomato_app`, `NOSUPERUSER`, `NOBYPASSRLS`) | `LIVE_VERIFIED` | Role attributes verified in `pg_roles`; `42501` denied on `schema_migrations` & direct `INSERT` |
-| `ENABLE` + `FORCE ROW LEVEL SECURITY` + transaction-local `set_config(..., true)` | `LIVE_VERIFIED` | Verified in `pg_class` / `pg_policies` and pooled single-connection reuse test (`npm run test:pg`) |
-| Web Crypto `tmt_` API key generation, SHA-256 hashing & constant-time compare | `TESTED` | Unit tested in `packages/db/tests/db.unit.test.ts`; hash-only DB storage verified in `test:pg` |
-| Bearer auth middleware (missing/malformed/invalid/revoked -> OpenAI `401`) | `TESTED` | Verified in `gateway.contract.test.ts` and `postgres.rls.test.ts` |
-| `POST /api/eval/team` (flag-gated, optional fields, exact `{ api_key }`) | `LIVE_VERIFIED` (local DB) | Verified `404` when off, `201 { api_key }` when on, defaults + custom fields, persisted in PG |
-| `GET /api/eval/providers` (flag-gated, exact provider IDs) | `TESTED` | Returns `404` when off; `200 { providers: ["groq", "cloudflare-workers-ai"] }` when on |
-| Team policy & `model: "auto"` / unrecognized model routing | `TESTED` | Verified in `gateway.contract.test.ts` and `postgres.rls.test.ts` (Team A -> `groq`, Team B -> `cloudflare-workers-ai`) |
-| `POST /v1/chat/completions` Groq adapter (`openai/gpt-oss-20b`) | `TESTED` (mocked) | External API previously verified; live authenticated gateway test awaiting `GROQ_API_KEY` |
-| `POST /v1/chat/completions` Cloudflare adapter (`@cf/zai-org/glm-4.7-flash`) | `TESTED` (mocked) | External API previously verified; live authenticated gateway test awaiting Cloudflare creds |
-| SSE streaming & tool calling through authenticated gateway | `TESTED` (mocked) | Live gateway E2E verification pending free-tier credentials (`npm run test:live`) |
-| Remote Neon Free PostgreSQL + Cloudflare Hyperdrive deployment | `IMPLEMENTED` (code/config) | `pg` + `nodejs_compat` + `HYPERDRIVE` binding abstraction ready; Neon/CF credentials unavailable locally |
+| `cheapest` routing (configurable cost profile + missing-cost fallback order) | `TESTED` (mocked) | `resilience.test.ts`, `m2.gateway.test.ts` (no invented vendor rates) |
+| `fastest` routing (isolate-local EWMA + deterministic cold-start) | `TESTED` (mocked) | `resilience.test.ts`, `m2.gateway.test.ts` |
+| `best_quality` routing (explicit provisional ranking) | `TESTED` (mocked) | `resilience.test.ts`, `m2.gateway.test.ts` (pending M6 eval data) |
+| `balanced` routing (documented `0.35/0.35/0.30` weights + tie-break) | `TESTED` (mocked) | `resilience.test.ts` |
+| Explicit model preservation (`groq/...`, `cloudflare-workers-ai/...`, `openai/gpt-oss-20b`, `@cf/...`) | `TESTED` (mocked) | `gateway.contract.test.ts`, `m2.gateway.test.ts` |
+| Bounded retries, jittered exponential backoff & `Retry-After` cap | `TESTED` (mocked) | `429`, `5xx`, timeout/network, permanent `401` skip, cancel during backoff |
+| Automatic cross-provider fallback & all-providers-unavailable error | `TESTED` (mocked) | `resilience.test.ts`, `m2.gateway.test.ts` |
+| Isolate-local circuit breaker (`CLOSED -> OPEN -> HALF_OPEN -> CLOSED`) | `TESTED` (mocked) | Threshold, skip open, probe success/fail/release, permanent/chaos exclusion |
+| `X-Tomato-Chaos: fail-provider=<provider-name>` (both directions + invalid rejection) | `TESTED` (mocked) | `fail-provider=groq` & `fail-provider=cloudflare-workers-ai`; breaker & next request unaffected |
+| SSE pre-first-event fallback vs no mid-stream provider switch | `TESTED` (mocked) | `resilience.test.ts`, `m2.gateway.test.ts` |
+| Routing headers (`x-tomato-provider`, `model`, `routing-mode`, `routing-policy`, `fallback-count`, `retry-count`) | `TESTED` (mocked) | `m2.gateway.test.ts` |
 
-## Overall M1 Verdict
+**M2 Notes & Limitations:**
+- Circuit breaker and EWMA latency tracker are **isolate-local** in-memory structures (not globally coordinated across Cloudflare Workers PoPs).
+- Cost profiles default to empty (missing-cost deterministic fallback order) so zero fake pricing claims exist.
+- Quality rankings are provisional configured rankings pending M6 prompt evaluation results.
 
-**M1 is NOT marked `LIVE_VERIFIED` / Passed yet.** All code, migrations, RLS protections, auth middleware, evaluator hooks, and PostgreSQL integration tests pass locally; the remaining items to close M1 are:
-1. Run `RUN_LIVE_PROVIDER_TESTS=true npm run test:live` with real free-tier `GROQ_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, and `CLOUDFLARE_API_TOKEN` against the local gateway + `tomato_app` PostgreSQL role.
-2. Provision Neon Free PostgreSQL + Cloudflare Hyperdrive (`wrangler hyperdrive create` using Neon's unpooled URL) once remote credentials are available.
+## M3–M8 — Not Started
+
+| Milestone | Scope | Status |
+|---|---|---|
+| **M3** | Team budgets, token limits and RPM limits | Not started |
+| **M4** | Tenant-isolated semantic cache | Not started |
+| **M5** | PII redaction, blocked topics and JSON Schema guardrails | Not started |
+| **M6** | Prompt registry, datasets, evaluations and promotion | Not started |
+| **M7** | Tracing, metrics, dashboard and spend visibility | Not started |
+| **M8** | Refund-resolution reference agent | Not started |
