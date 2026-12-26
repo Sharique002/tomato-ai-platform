@@ -1733,11 +1733,13 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
       const tNone = await teamRepo.provisionTeam({ name: "pg-m71-none", rpmLimit: 60, budgetInr: 100, tokenBudget: 50_000 });
       createdTeamIds.push(tComp.teamId, tMix.teamId, tNone.teamId);
       const periodStart = getUtcMonthPeriodStart();
-      const t0 = Date.now() - 120_000;
-      const startIso = new Date(t0 - 60_000).toISOString();
-      const endIso = new Date(Date.now() + 60_000).toISOString();
+      const beforeCompIso = (
+        await adminClient.query<{ ts: Date }>("SELECT clock_timestamp() AS ts")
+      ).rows[0]!.ts.toISOString();
+      const t0 = Date.parse(beforeCompIso);
+      const startIso = beforeCompIso;
 
-      const insertTrace = (teamId: string, apiKeyId: string, provider: "groq" | "cloudflare-workers-ai", model: string, tsOffset: number) =>
+      const insertTrace = (teamId: string, apiKeyId: string, provider: "groq" | "cloudflare-workers-ai", model: string, startedIso: string) =>
         obsRepo.persistTrace({
           trace: {
             id: crypto.randomUUID(),
@@ -1773,8 +1775,8 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
             providerMetering: null,
             accountingOutcome: "completed",
             errorCode: null,
-            startedAt: new Date(t0 + tsOffset).toISOString(),
-            completedAt: new Date(t0 + tsOffset + 50).toISOString()
+            startedAt: startedIso,
+            completedAt: startedIso
           },
           events: []
         });
@@ -1828,23 +1830,33 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
       };
 
       // Team Complete: 2 priced groq + 1 separate reservation_estimate
-      await insertTrace(tComp.teamId, tComp.apiKeyId, "groq", "openai/gpt-oss-20b", 100);
+      await new Promise((r) => setTimeout(r, 15));
+      const tCompTraceIso = (await adminClient.query<{ ts: Date }>("SELECT clock_timestamp() AS ts")).rows[0]!.ts.toISOString();
+      await insertTrace(tComp.teamId, tComp.apiKeyId, "groq", "openai/gpt-oss-20b", tCompTraceIso);
       await addLedger(tComp.teamId, tComp.apiKeyId, "groq", "openai/gpt-oss-20b", "priced");
       await addLedger(tComp.teamId, tComp.apiKeyId, "groq", "openai/gpt-oss-20b", "priced");
       await addLedger(tComp.teamId, tComp.apiKeyId, "groq", "openai/gpt-oss-20b", "reservation_estimate");
+      const afterCompIso = (
+        await adminClient.query<{ ts: Date }>("SELECT clock_timestamp() AS ts")
+      ).rows[0]!.ts.toISOString();
+      await new Promise((r) => setTimeout(r, 15));
 
       // Team Mixed: groq priced (complete), cloudflare priced + unpriced (partial)
-      await insertTrace(tMix.teamId, tMix.apiKeyId, "groq", "openai/gpt-oss-20b", 200);
-      await insertTrace(tMix.teamId, tMix.apiKeyId, "cloudflare-workers-ai", "@cf/zai-org/glm-4.7-flash", 300);
+      const tMixTrace1Iso = (await adminClient.query<{ ts: Date }>("SELECT clock_timestamp() AS ts")).rows[0]!.ts.toISOString();
+      await insertTrace(tMix.teamId, tMix.apiKeyId, "groq", "openai/gpt-oss-20b", tMixTrace1Iso);
+      await insertTrace(tMix.teamId, tMix.apiKeyId, "cloudflare-workers-ai", "@cf/zai-org/glm-4.7-flash", tMixTrace1Iso);
       await addLedger(tMix.teamId, tMix.apiKeyId, "groq", "openai/gpt-oss-20b", "priced");
       await addLedger(tMix.teamId, tMix.apiKeyId, "cloudflare-workers-ai", "@cf/zai-org/glm-4.7-flash", "priced");
       await addLedger(tMix.teamId, tMix.apiKeyId, "cloudflare-workers-ai", "@cf/zai-org/glm-4.7-flash", "unpriced");
 
       // Team Unavailable: only unpriced provider_reported entry
-      await insertTrace(tNone.teamId, tNone.apiKeyId, "groq", "openai/gpt-oss-20b", 400);
+      const tNoneTraceIso = (await adminClient.query<{ ts: Date }>("SELECT clock_timestamp() AS ts")).rows[0]!.ts.toISOString();
+      await insertTrace(tNone.teamId, tNone.apiKeyId, "groq", "openai/gpt-oss-20b", tNoneTraceIso);
       await addLedger(tNone.teamId, tNone.apiKeyId, "groq", "openai/gpt-oss-20b", "unpriced");
 
+      const endIso = new Date(Math.max(Date.now(), t0) + 60_000).toISOString();
       const filter = { startIso, endIso };
+      const completeWindow = { startIso: beforeCompIso, endIso: afterCompIso };
       const ovComp = await obsRepo.getTeamOverview(tComp.teamId, filter);
       expect(ovComp.pricing_coverage).toBe("complete");
       expect(ovComp.estimated_spend_inr).toBe("0.500000");
@@ -1856,6 +1868,14 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
       expect(budComp?.spend_inr_estimated_from_reported).toBe("0.500000");
       expect(budComp?.spend_inr_reservation_estimate).toBe("0.200000");
       expect(budComp?.spend_utilization_pct).toBe(0.7); // (0.50 + 0.20) / 100 * 100
+      expect(budComp?.by_model.find((m) => m.provider === "groq" && m.model === "openai/gpt-oss-20b")).toMatchObject({
+        pricing_coverage: "complete",
+        estimated_cost_inr: "0.500000",
+        unpriced_reported_count: 0,
+        reservation_estimate_inr: "0.200000",
+        provider_reported_tokens: 30,
+        estimated_tokens: 50
+      });
 
       const ovMix = await obsRepo.getTeamOverview(tMix.teamId, filter);
       expect(ovMix.pricing_coverage).toBe("partial");
@@ -1869,12 +1889,41 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
       expect(provMix.find((p) => p.provider === "cloudflare-workers-ai")?.pricing_coverage).toBe("partial");
       expect(provMix.find((p) => p.provider === "cloudflare-workers-ai")?.estimated_cost_inr).toBeNull();
 
+      // Team model-level pricing coverage via getTeamModels() on PG16
+      const modelsMix = await obsRepo.getTeamModels(tMix.teamId, filter);
+      expect(modelsMix.find((m) => m.provider === "groq" && m.model === "openai/gpt-oss-20b")).toMatchObject({
+        pricing_coverage: "complete",
+        estimated_cost_inr: "0.250000",
+        cost_is_estimate: true,
+        priced_reported_count: 1,
+        unpriced_reported_count: 0
+      });
+      expect(modelsMix.find((m) => m.provider === "cloudflare-workers-ai" && m.model === "@cf/zai-org/glm-4.7-flash")).toMatchObject({
+        pricing_coverage: "partial",
+        estimated_cost_inr: null,
+        cost_is_estimate: false,
+        priced_reported_count: 1,
+        unpriced_reported_count: 1
+      });
+
       const budMix = await obsRepo.getTeamBudgetStatus(tMix.teamId, periodStart);
       expect(budMix?.pricing_coverage).toBe("partial");
       expect(budMix?.spend_inr_estimated_from_reported).toBeNull();
       expect(budMix?.spend_utilization_pct).toBeNull();
       expect(budMix?.by_provider.find((p) => p.provider === "groq")?.pricing_coverage).toBe("complete");
       expect(budMix?.by_provider.find((p) => p.provider === "cloudflare-workers-ai")?.pricing_coverage).toBe("partial");
+      expect(budMix?.by_model.find((m) => m.provider === "groq" && m.model === "openai/gpt-oss-20b")).toMatchObject({
+        pricing_coverage: "complete",
+        estimated_cost_inr: "0.250000",
+        unpriced_reported_count: 0,
+        reservation_estimate_inr: "0.000000"
+      });
+      expect(budMix?.by_model.find((m) => m.provider === "cloudflare-workers-ai" && m.model === "@cf/zai-org/glm-4.7-flash")).toMatchObject({
+        pricing_coverage: "partial",
+        estimated_cost_inr: null,
+        unpriced_reported_count: 1,
+        reservation_estimate_inr: "0.000000"
+      });
       expect(budMix?.daily_spend[0]?.pricing_coverage).toBe("partial");
       expect(budMix?.daily_spend[0]?.estimated_cost_inr).toBeNull();
 
@@ -1883,7 +1932,55 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
       expect(budNone?.spend_inr_estimated_from_reported).toBeNull();
       expect(budNone?.spend_utilization_pct).toBeNull();
 
-      // Admin SQL functions via restricted tomato_app reflect honest partial coverage too
+      // Admin SQL functions via restricted tomato_app: complete sub-window vs mixed full window
+      const admProvsComp = await obsRepo.getAdminProviders(completeWindow);
+      expect(admProvsComp.find((p) => p.provider === "groq")).toMatchObject({
+        pricing_coverage: "complete",
+        estimated_cost_inr: "0.500000",
+        cost_is_estimate: true,
+        priced_reported_count: 2,
+        unpriced_reported_count: 0
+      });
+      const admModelsComp = await obsRepo.getAdminModels(completeWindow);
+      expect(admModelsComp.find((m) => m.provider === "groq" && m.model === "openai/gpt-oss-20b")).toMatchObject({
+        pricing_coverage: "complete",
+        estimated_cost_inr: "0.500000",
+        cost_is_estimate: true,
+        priced_reported_count: 2,
+        unpriced_reported_count: 0
+      });
+
+      const admProvsFull = await obsRepo.getAdminProviders(filter);
+      expect(admProvsFull.find((p) => p.provider === "groq")).toMatchObject({
+        pricing_coverage: "partial",
+        estimated_cost_inr: null,
+        cost_is_estimate: false,
+        priced_reported_count: 3,
+        unpriced_reported_count: 1
+      });
+      expect(admProvsFull.find((p) => p.provider === "cloudflare-workers-ai")).toMatchObject({
+        pricing_coverage: "partial",
+        estimated_cost_inr: null,
+        cost_is_estimate: false,
+        priced_reported_count: 1,
+        unpriced_reported_count: 1
+      });
+      const admModelsFull = await obsRepo.getAdminModels(filter);
+      expect(admModelsFull.find((m) => m.provider === "groq" && m.model === "openai/gpt-oss-20b")).toMatchObject({
+        pricing_coverage: "partial",
+        estimated_cost_inr: null,
+        cost_is_estimate: false,
+        priced_reported_count: 3,
+        unpriced_reported_count: 1
+      });
+      expect(admModelsFull.find((m) => m.provider === "cloudflare-workers-ai" && m.model === "@cf/zai-org/glm-4.7-flash")).toMatchObject({
+        pricing_coverage: "partial",
+        estimated_cost_inr: null,
+        cost_is_estimate: false,
+        priced_reported_count: 1,
+        unpriced_reported_count: 1
+      });
+
       const admOv = await obsRepo.getAdminOverview(filter);
       expect(admOv.pricing_coverage).toBe("partial");
       expect(admOv.estimated_spend_inr).toBeNull();

@@ -1,6 +1,6 @@
 # Tomato AI — Status & Milestone Acceptance Matrix
 
-**Last Updated:** 2026-12-27 (Phase 08.1 / M7.1 Security & Cost-Accuracy Hardening)
+**Last Updated:** 2026-12-27 (Phase 08.2 / M7.1 Model-Scope Test Closure)
 **Budget:** ₹0 local development only
 
 > **Verification scope note:** GitHub Actions CI (`ci.yml`) runs `npm run typecheck` and `npm run test` (unit/contract tests with mocked providers). Real PostgreSQL 16 + `pgvector` tests (`npm run test:pg`) and Wrangler dry-run checks (`npm run check:gateway-bundle`) run locally against `/home/shari/tomato-ai-lab`.
@@ -17,13 +17,13 @@
 **Status: COMPLETE & CI GREEN** *(`ffe6882` / run `52012837143`)*
 
 ## M7.1 — Security & Cost-Accuracy Hardening
-**Status: IMPLEMENTED & LOCALLY VERIFIED** *(13/13 unit files, 90/90 tests; 9/9 real PG16 `tomato_app` tests; CI verified on push)*
+**Status: COMPLETE & CI GREEN** *(`8a0ade2` / run `52014146622`; Phase 08.2 model/admin test closure verified locally — 13/13 unit files, 90/90 tests; 9/9 real PG16 `tomato_app` tests; bundle `1718.51 KiB / gzip: 300.85 KiB`)*
 
 | Requirement | Status | Evidence |
 |---|---|---|
 | Migration `0007_m7_admin_function_permissions.sql` revoking `PUBLIC` `EXECUTE` on all 5 `SECURITY DEFINER` admin functions | `LIVE_VERIFIED` (local PG16) | Applied + idempotency rerun (`SKIP`); `proacl = {tomato=X/tomato,tomato_app=X/tomato}`; `public_exec = f`; `tomato_app_exec = t`; unrelated unprivileged role denied (`42501`) on all 5 functions |
 | `scripts/db-provision-app-role.mjs` revokes `PUBLIC` before granting `EXECUTE` to `tomato_app` | `LIVE_VERIFIED` (local PG16) | Re-run confirmed `proacl` contains no `=X/` default `PUBLIC` grant |
-| Per-scope pricing completeness (`complete` / `partial` / `unavailable`) across overview, provider, model, daily, budget, and all 4 admin SQL functions | `TESTED` + `LIVE_VERIFIED` (local PG16) | `m7.observability.test.ts` (Scenarios A–F) + `postgres.rls.test.ts` (mixed priced/unpriced returns `null` total + `null` utilization, never partial sum or fabricated `0`) |
+| Per-scope pricing completeness (`complete` / `partial` / `unavailable`) across overview, provider, model, daily, budget (`by_provider`, `by_model`, `daily_spend`), and all 4 admin SQL functions | `TESTED` + `LIVE_VERIFIED` (local PG16) | `m7.observability.test.ts` + `postgres.rls.test.ts` verify complete vs partial/null handling, unpriced counts, and separate reservation estimates across `getTeamModels()`, budget `by_model`, `getAdminProviders()`, and `getAdminModels()` (zero production defects found) |
 | Dashboard incomplete-pricing states & safe DOM rendering | `TESTED` | Displays `"Partial — some provider usage is unpriced"` and `"Unavailable — pricing configuration or usage data missing"` |
 | Gateway admin API auth (`TOMATO_ADMIN_API_KEY`) & team tenant isolation preserved | `TESTED` + `LIVE_VERIFIED` (local PG16) | Missing/invalid key `401`, valid key `200`, cross-team reads denied |
 

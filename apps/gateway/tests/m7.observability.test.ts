@@ -893,6 +893,13 @@ describe("M7 gateway tracing, async scheduling, metrics, spend, admin auth & das
     expect(bA.spend_inr_reservation_estimate).toBe("0.200000");
     expect(bA.spend_inr_reserved).toBe("0.100000");
     expect(bA.spend_utilization_pct).toBe(1.8); // (1.5 + 0.2 + 0.1) / 100 * 100
+    const bAModel = bA.by_model.find((m) => m.provider === "groq" && m.model === "openai/gpt-oss-20b")!;
+    expect(bAModel.pricing_coverage).toBe("complete");
+    expect(bAModel.estimated_cost_inr).toBe("1.500000");
+    expect(bAModel.unpriced_reported_count).toBe(0);
+    expect(bAModel.reservation_estimate_inr).toBe("0.200000");
+    expect(bAModel.provider_reported_tokens).toBe(300);
+    expect(bAModel.estimated_tokens).toBe(40);
 
     // Scenario B + D + E: partial team, groq complete, cf partial, day1 complete, day2 partial
     const ovB = ObservabilityOverviewSchema.parse(
@@ -914,12 +921,47 @@ describe("M7 gateway tracing, async scheduling, metrics, spend, admin auth & das
     expect(cfB.estimated_cost_inr).toBeNull();
     expect(cfB.unpriced_reported_count).toBe(1);
 
+    // Team model-level pricing coverage via getTeamModels()
+    const modelsB = (await (await app.request(`/api/observability/models?${qs}`, { headers: { authorization: `Bearer ${tPartial.apiKey}` } }, env)).json()) as {
+      models: Array<{
+        provider: string;
+        model: string;
+        pricing_coverage: string;
+        estimated_cost_inr: string | null;
+        cost_is_estimate: boolean;
+        priced_reported_count: number;
+        unpriced_reported_count: number;
+      }>;
+    };
+    const groqModelB = modelsB.models.find((m) => m.provider === "groq" && m.model === "openai/gpt-oss-20b")!;
+    const cfModelB = modelsB.models.find((m) => m.provider === "cloudflare-workers-ai" && m.model === "@cf/zai-org/glm-4.7-flash")!;
+    expect(groqModelB.pricing_coverage).toBe("complete");
+    expect(groqModelB.estimated_cost_inr).toBe("0.750000");
+    expect(groqModelB.cost_is_estimate).toBe(true);
+    expect(groqModelB.priced_reported_count).toBe(1);
+    expect(groqModelB.unpriced_reported_count).toBe(0);
+    expect(cfModelB.pricing_coverage).toBe("partial");
+    expect(cfModelB.estimated_cost_inr).toBeNull();
+    expect(cfModelB.cost_is_estimate).toBe(false);
+    expect(cfModelB.priced_reported_count).toBe(1);
+    expect(cfModelB.unpriced_reported_count).toBe(1);
+
     const bB = ObservabilityBudgetStatusSchema.parse(
       await (await app.request("/api/observability/budget?period=2026-12-01", { headers: { authorization: `Bearer ${tPartial.apiKey}` } }, env)).json()
     );
     expect(bB.pricing_coverage).toBe("partial");
     expect(bB.spend_inr_estimated_from_reported).toBeNull();
     expect(bB.spend_utilization_pct).toBeNull();
+    expect(bB.spend_inr_reservation_estimate).toBe("0.250000");
+    expect(bB.spend_inr_reserved).toBe("0.050000");
+    const bBGroqModel = bB.by_model.find((m) => m.provider === "groq" && m.model === "openai/gpt-oss-20b")!;
+    const bBCfModel = bB.by_model.find((m) => m.provider === "cloudflare-workers-ai" && m.model === "@cf/zai-org/glm-4.7-flash")!;
+    expect(bBGroqModel.pricing_coverage).toBe("complete");
+    expect(bBGroqModel.estimated_cost_inr).toBe("0.750000");
+    expect(bBGroqModel.unpriced_reported_count).toBe(0);
+    expect(bBCfModel.pricing_coverage).toBe("partial");
+    expect(bBCfModel.estimated_cost_inr).toBeNull();
+    expect(bBCfModel.unpriced_reported_count).toBe(1);
     expect(bB.daily_spend.find((d) => d.day === "2026-12-26")?.pricing_coverage).toBe("complete");
     expect(bB.daily_spend.find((d) => d.day === "2026-12-26")?.estimated_cost_inr).toBe("0.750000");
     expect(bB.daily_spend.find((d) => d.day === "2026-12-27")?.pricing_coverage).toBe("partial");
@@ -934,7 +976,7 @@ describe("M7 gateway tracing, async scheduling, metrics, spend, admin auth & das
     expect(bC.spend_utilization_pct).toBeNull();
     expect(bC.unpriced_reported_count).toBe(1);
 
-    // Cross-team admin overview must be partial, NEVER claiming complete total
+    // Cross-team admin overview, providers, and models (complete day1 window vs partial full window)
     const admOv = ObservabilityOverviewSchema.parse(
       await (await app.request(`/api/admin/observability/overview?${qs}`, { headers: { authorization: `Bearer ${ADMIN_KEY}` } }, env)).json()
     );
@@ -942,5 +984,56 @@ describe("M7 gateway tracing, async scheduling, metrics, spend, admin auth & das
     expect(admOv.estimated_spend_inr).toBeNull();
     expect(admOv.priced_reported_count).toBe(4);
     expect(admOv.unpriced_reported_count).toBe(2);
+
+    const day1Qs = "start=2026-12-26T00:00:00.000Z&end=2026-12-26T23:59:59.000Z";
+    const admProvsComplete = (await (await app.request(`/api/admin/observability/providers?${day1Qs}`, { headers: { authorization: `Bearer ${ADMIN_KEY}` } }, env)).json()) as {
+      providers: Array<{ provider: string; pricing_coverage: string; estimated_cost_inr: string | null; priced_reported_count: number; unpriced_reported_count: number }>;
+    };
+    const admGroqComplete = admProvsComplete.providers.find((p) => p.provider === "groq")!;
+    expect(admGroqComplete.pricing_coverage).toBe("complete");
+    expect(admGroqComplete.estimated_cost_inr).toBe("1.250000"); // 0.50 (tComplete) + 0.75 (tPartial)
+    expect(admGroqComplete.priced_reported_count).toBe(2);
+    expect(admGroqComplete.unpriced_reported_count).toBe(0);
+
+    const admModelsComplete = (await (await app.request(`/api/admin/observability/models?${day1Qs}`, { headers: { authorization: `Bearer ${ADMIN_KEY}` } }, env)).json()) as {
+      models: Array<{ provider: string; model: string; pricing_coverage: string; estimated_cost_inr: string | null; priced_reported_count: number; unpriced_reported_count: number }>;
+    };
+    const admGroqModelComplete = admModelsComplete.models.find((m) => m.provider === "groq" && m.model === "openai/gpt-oss-20b")!;
+    expect(admGroqModelComplete.pricing_coverage).toBe("complete");
+    expect(admGroqModelComplete.estimated_cost_inr).toBe("1.250000");
+    expect(admGroqModelComplete.priced_reported_count).toBe(2);
+    expect(admGroqModelComplete.unpriced_reported_count).toBe(0);
+
+    const admProvsPartial = (await (await app.request(`/api/admin/observability/providers?${qs}`, { headers: { authorization: `Bearer ${ADMIN_KEY}` } }, env)).json()) as {
+      providers: Array<{ provider: string; pricing_coverage: string; estimated_cost_inr: string | null; priced_reported_count: number; unpriced_reported_count: number }>;
+    };
+    expect(admProvsPartial.providers.find((p) => p.provider === "groq")).toMatchObject({
+      pricing_coverage: "partial",
+      estimated_cost_inr: null,
+      priced_reported_count: 3,
+      unpriced_reported_count: 1
+    });
+    expect(admProvsPartial.providers.find((p) => p.provider === "cloudflare-workers-ai")).toMatchObject({
+      pricing_coverage: "partial",
+      estimated_cost_inr: null,
+      priced_reported_count: 1,
+      unpriced_reported_count: 1
+    });
+
+    const admModelsPartial = (await (await app.request(`/api/admin/observability/models?${qs}`, { headers: { authorization: `Bearer ${ADMIN_KEY}` } }, env)).json()) as {
+      models: Array<{ provider: string; model: string; pricing_coverage: string; estimated_cost_inr: string | null; priced_reported_count: number; unpriced_reported_count: number }>;
+    };
+    expect(admModelsPartial.models.find((m) => m.provider === "groq" && m.model === "openai/gpt-oss-20b")).toMatchObject({
+      pricing_coverage: "partial",
+      estimated_cost_inr: null,
+      priced_reported_count: 3,
+      unpriced_reported_count: 1
+    });
+    expect(admModelsPartial.models.find((m) => m.provider === "cloudflare-workers-ai" && m.model === "@cf/zai-org/glm-4.7-flash")).toMatchObject({
+      pricing_coverage: "partial",
+      estimated_cost_inr: null,
+      priced_reported_count: 1,
+      unpriced_reported_count: 1
+    });
   });
 });
