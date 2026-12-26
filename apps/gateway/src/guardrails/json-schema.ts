@@ -1,4 +1,6 @@
 import { Validator } from "@cfworker/json-schema";
+import { isSafePattern } from "redos-detector";
+import safeRegex from "safe-regex2";
 
 type Draft = "4" | "7" | "2019-09" | "2020-12";
 import {
@@ -17,6 +19,88 @@ export const MAX_JSON_SCHEMA_BYTES = 32_768;
 export const MAX_JSON_SCHEMA_DEPTH = 16;
 export const MAX_JSON_SCHEMA_NODES = 500;
 export const MAX_SCHEMA_PATTERN_LENGTH = 256;
+export const MAX_SCHEMA_REGEX_QUANTIFIER_BOUND = 64;
+export const MAX_REDOS_DETECTOR_SCORE = 50;
+export const MAX_REDOS_DETECTOR_STEPS = 2_500;
+export const MAX_REDOS_DETECTOR_TIMEOUT_MS = 200;
+
+const BACKREFERENCE_REGEX = /(?:^|[^\\])(?:\\\\)*(?:\\[1-9]|\\k<)/;
+const LOOKAROUND_REGEX = /(?:^|[^\\])(?:\\\\)*\(\?(?:=|!|<=|<!)/;
+const BOUNDED_QUANTIFIER_REGEX = /\{(\d+)(?:,(\d*))?\}/g;
+
+/**
+ * Deterministic, static regex-safety policy for JSON Schema pattern & patternProperties keys.
+ * Never executes untrusted patterns; rejects backreferences, lookarounds, large bounds,
+ * nested quantifiers (safe-regex2), and ambiguous repeated alternations (redos-detector).
+ */
+export function validateSafeRegexPattern(
+  pattern: string,
+  fieldLabel: string
+): string | null {
+  if (typeof pattern !== "string" || pattern.length === 0 || pattern.length > MAX_SCHEMA_PATTERN_LENGTH) {
+    return `JSON Schema ${fieldLabel} must be a non-empty string of at most ${MAX_SCHEMA_PATTERN_LENGTH} characters.`;
+  }
+  if (BACKREFERENCE_REGEX.test(pattern)) {
+    return `JSON Schema ${fieldLabel} must not use regex backreferences.`;
+  }
+  if (LOOKAROUND_REGEX.test(pattern)) {
+    return `JSON Schema ${fieldLabel} must not use regex lookaround assertions.`;
+  }
+  for (const match of pattern.matchAll(BOUNDED_QUANTIFIER_REGEX)) {
+    const min = Number(match[1]);
+    const maxRaw = match[2];
+    if (!Number.isInteger(min) || min > MAX_SCHEMA_REGEX_QUANTIFIER_BOUND) {
+      return `JSON Schema ${fieldLabel} quantifier bound exceeds maximum (${MAX_SCHEMA_REGEX_QUANTIFIER_BOUND}).`;
+    }
+    if (maxRaw !== undefined && maxRaw !== "") {
+      const max = Number(maxRaw);
+      if (!Number.isInteger(max) || max > MAX_SCHEMA_REGEX_QUANTIFIER_BOUND || max < min) {
+        return `JSON Schema ${fieldLabel} quantifier range is invalid or exceeds maximum (${MAX_SCHEMA_REGEX_QUANTIFIER_BOUND}).`;
+      }
+    }
+  }
+
+  try {
+    // Syntax check only; never execute the untrusted pattern.
+    new RegExp(pattern);
+  } catch {
+    return `JSON Schema ${fieldLabel} is not a valid regular expression.`;
+  }
+
+  try {
+    if (!safeRegex(pattern)) {
+      return `JSON Schema ${fieldLabel} was rejected as potentially unsafe against catastrophic backtracking.`;
+    }
+  } catch {
+    return `JSON Schema ${fieldLabel} could not be verified as regex-safe.`;
+  }
+
+  try {
+    const direct = isSafePattern(pattern, {
+      maxScore: MAX_REDOS_DETECTOR_SCORE,
+      maxSteps: MAX_REDOS_DETECTOR_STEPS,
+      timeout: MAX_REDOS_DETECTOR_TIMEOUT_MS
+    });
+    if (!direct.safe) {
+      return `JSON Schema ${fieldLabel} was rejected as potentially unsafe against catastrophic backtracking.`;
+    }
+    if (!pattern.endsWith("$")) {
+      // Also probe anchored form so unanchored patterns like (a+)+ or (a|aa)+ are caught.
+      const anchored = isSafePattern(`(?:${pattern})$`, {
+        maxScore: MAX_REDOS_DETECTOR_SCORE,
+        maxSteps: MAX_REDOS_DETECTOR_STEPS,
+        timeout: MAX_REDOS_DETECTOR_TIMEOUT_MS
+      });
+      if (!anchored.safe) {
+        return `JSON Schema ${fieldLabel} was rejected as potentially unsafe against catastrophic backtracking.`;
+      }
+    }
+  } catch {
+    return `JSON Schema ${fieldLabel} could not be verified as regex-safe.`;
+  }
+
+  return null;
+}
 export const MAX_REPAIR_FAILED_OUTPUT_CHARS = 4_096;
 export const MAX_VALIDATION_ERRORS_REPORTED = 5;
 export const MAX_VALIDATION_ERROR_LENGTH = 160;
@@ -202,16 +286,12 @@ function validateSchemaNode(
   }
 
   if (node.pattern !== undefined) {
-    if (
-      typeof node.pattern !== "string" ||
-      node.pattern.length > MAX_SCHEMA_PATTERN_LENGTH
-    ) {
-      return `JSON Schema pattern must be a string of at most ${MAX_SCHEMA_PATTERN_LENGTH} characters.`;
-    }
-    try {
-      new RegExp(node.pattern);
-    } catch {
-      return "JSON Schema pattern is not a valid regular expression.";
+    const patternError =
+      typeof node.pattern === "string"
+        ? validateSafeRegexPattern(node.pattern, "pattern")
+        : "JSON Schema pattern must be a string.";
+    if (patternError) {
+      return patternError;
     }
   }
 
@@ -254,7 +334,11 @@ function validateSchemaNode(
       if (!isPlainObject(node[mapKey])) {
         return `JSON Schema keyword "${mapKey}" must be an object.`;
       }
-      for (const child of Object.values(node[mapKey] as Record<string, unknown>)) {
+      for (const [entryKey, child] of Object.entries(node[mapKey] as Record<string, unknown>)) {
+        if (mapKey === "patternProperties") {
+          const patternErr = validateSafeRegexPattern(entryKey, "patternProperties key");
+          if (patternErr) return patternErr;
+        }
         const err = validateSchemaNode(child, root, depth + 1, state, draft);
         if (err) return err;
       }

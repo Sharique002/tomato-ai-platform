@@ -13,7 +13,7 @@ OpenAI-compatible LLM gateway for **40 product teams**, built for a **₹0 devel
 | **M2** | Routing, fallback, retries, circuit breakers and chaos | Implemented, mock-tested & CI green (`51953399352`) |
 | **M3** | Team budgets, token limits and RPM limits | Locally verified & CI green (`51954620745`, `51955641700`) |
 | **M4** | Tenant-isolated semantic cache | Complete locally & CI green (`51957353698`; live embedding call optional/manual) |
-| **M5** | PII redaction, blocked topics and JSON Schema guardrails | Implemented & locally verified (unit + PG16; CI run checked on push) |
+| **M5** | PII redaction, blocked topics and JSON Schema guardrails | Complete & CI green (`1185cee`, run `51961517854`); **M5.1** nested PII/topics & regex hardening added |
 | **M6** | Prompt registry, datasets, evaluations and promotion | Not started |
 | **M7** | Tracing, metrics, dashboard and spend visibility | Not started |
 | **M8** | Refund-resolution reference agent | Not started |

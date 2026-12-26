@@ -1,6 +1,6 @@
 # Tomato AI — Status & Milestone Acceptance Matrix
 
-**Last Updated:** 2026-12-26 (Phase 06 / M5 PII, Blocked Topics & JSON Schema Guardrails)
+**Last Updated:** 2026-12-26 (Phase 06 / M5 + M5.1 Security Hardening)
 **Budget:** ₹0 local development only
 
 > **Verification scope note:** GitHub Actions CI (`ci.yml`) runs `npm run typecheck` and `npm run test` (unit/contract tests with mocked providers). Real PostgreSQL 16 + `pgvector` tests (`npm run test:pg`) and Wrangler dry-run checks (`npm run check:gateway-bundle`) run locally against `/home/shari/tomato-ai-lab`.
@@ -18,7 +18,13 @@
 **Status: COMPLETE (LOCALLY VERIFIED & CI GREEN)** *(commit `38d0a58417708f57650e37958dc300092550df73`, run `51957353698`; docs run `51960103354`; mocked embeddings in CI, live Cloudflare embedding call optional/manual)*
 
 ## M5 — PII Redaction, Blocked Topics & JSON Schema Guardrails
-**Status: IMPLEMENTED & LOCALLY VERIFIED** *(9/9 unit files, 72/72 tests; 6/6 real PG16 `tomato_app` tests; Wrangler dry-run `1298.92 KiB / gzip: 224.47 KiB`; CI verified on push)*
+**Status: COMPLETE & CI GREEN** *(M5 commit `1185ceec63f3987b76d7ffc1562e82b95659d789`, GitHub Actions run `51961517854` — `Success`; M5.1 hardening verified locally, CI checked on push)*
+
+### M5.1 Security Hardening Additions
+- Nested-field PII redaction & blocked-topic checks covering `assistant.tool_calls[].function.arguments` (JSON-aware values only; conservative raw fallback on malformed JSON; depth capped at `32` failing closed `400`), `assistant.refusal`, `messages[].name`, `tools[].function.description`, schema descriptive keywords (`description`, `title`, `$comment`) on `tools[].function.parameters` and `response_format.json_schema.schema`, `response_format.json_schema.description`, and `user`.
+- Redaction & topic blocking now run **before** `compileResponseJsonSchema()` so repair prompts never receive unredacted schema descriptions.
+- Deterministic static regex-safety policy applied to `pattern` and every `patternProperties` key (length `<= 256`, no backreferences/lookarounds, quantifier bounds `<= 64`, `safe-regex2`, and `redos-detector` direct + anchored checks with `maxScore: 50`, `maxSteps: 2500`, `timeout: 200ms`, fail closed `400 invalid_json_schema`).
+- **Remaining M5.1 limitations:** static regex analysis is defense-in-depth rather than a formal linear-time RE2 proof; regex PII redaction does not cover free-text person names/addresses; schema `const`/`default`/`enum` values and property identifiers are intentionally preserved unredacted to keep schemas structurally valid.
 
 | Requirement | Status | Evidence |
 |---|---|---|

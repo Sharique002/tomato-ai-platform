@@ -1,9 +1,43 @@
-import type { ChatCompletionRequest, ChatMessage } from "@tomato-ai/contracts";
+import type {
+  AssistantToolCall,
+  ChatCompletionRequest,
+  ChatMessage,
+  ChatToolDefinition,
+  ResponseFormat
+} from "@tomato-ai/contracts";
 
 export const REDACTED_EMAIL = "[REDACTED_EMAIL]";
 export const REDACTED_AADHAAR = "[REDACTED_AADHAAR]";
 export const REDACTED_PAN = "[REDACTED_PAN]";
 export const REDACTED_PHONE = "[REDACTED_PHONE]";
+export const MAX_SANITIZE_DEPTH = 32;
+
+const SCHEMA_DESCRIPTIVE_KEYS = new Set(["description", "title", "$comment"]);
+const SCHEMA_MAP_KEYS = new Set([
+  "properties",
+  "patternProperties",
+  "$defs",
+  "definitions",
+  "dependentSchemas"
+]);
+const SCHEMA_SUB_KEYS = new Set([
+  "additionalProperties",
+  "not",
+  "if",
+  "then",
+  "else",
+  "contains",
+  "propertyNames"
+]);
+const SCHEMA_ARRAY_KEYS = new Set(["allOf", "anyOf", "oneOf", "prefixItems"]);
+
+export class UnsafeGuardrailPayloadError extends Error {
+  readonly code = "invalid_guardrail_payload";
+  constructor(message: string) {
+    super(message);
+    this.name = "UnsafeGuardrailPayloadError";
+  }
+}
 
 export interface PiiCounts {
   email: number;
@@ -59,6 +93,17 @@ function countDigits(input: string): number {
     }
   }
   return count;
+}
+
+function addCounts(target: PiiCounts, delta: PiiCounts): void {
+  target.email += delta.email;
+  target.aadhaar += delta.aadhaar;
+  target.pan += delta.pan;
+  target.phone += delta.phone;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -144,8 +189,138 @@ export function redactTextPii(input: string): TextPiiRedactionResult {
   return { text, piiDetected, counts };
 }
 
+function redactJsonValuePii(
+  value: unknown,
+  totalCounts: PiiCounts,
+  depth: number
+): { value: unknown; piiDetected: boolean } {
+  if (depth > MAX_SANITIZE_DEPTH) {
+    throw new UnsafeGuardrailPayloadError(
+      "Nested tool-call arguments exceed maximum safe sanitization depth."
+    );
+  }
+  if (typeof value === "string") {
+    const res = redactTextPii(value);
+    if (res.piiDetected) {
+      addCounts(totalCounts, res.counts);
+    }
+    return { value: res.text, piiDetected: res.piiDetected };
+  }
+  if (Array.isArray(value)) {
+    let detected = false;
+    const out = value.map((item) => {
+      const res = redactJsonValuePii(item, totalCounts, depth + 1);
+      if (res.piiDetected) detected = true;
+      return res.value;
+    });
+    return { value: out, piiDetected: detected };
+  }
+  if (isPlainObject(value)) {
+    let detected = false;
+    const out: Record<string, unknown> = {};
+    // Preserve JSON property keys verbatim; redact string values only.
+    for (const [k, v] of Object.entries(value)) {
+      const res = redactJsonValuePii(v, totalCounts, depth + 1);
+      if (res.piiDetected) detected = true;
+      out[k] = res.value;
+    }
+    return { value: out, piiDetected: detected };
+  }
+  return { value, piiDetected: false };
+}
+
+function redactToolArgumentsString(
+  rawArgs: string,
+  totalCounts: PiiCounts
+): { text: string; piiDetected: boolean } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawArgs);
+  } catch {
+    // Malformed JSON arguments: redact raw string conservatively rather than passing PII through.
+    const res = redactTextPii(rawArgs);
+    if (res.piiDetected) {
+      addCounts(totalCounts, res.counts);
+    }
+    return { text: res.text, piiDetected: res.piiDetected };
+  }
+
+  const res = redactJsonValuePii(parsed, totalCounts, 0);
+  return {
+    text: res.piiDetected ? JSON.stringify(res.value) : rawArgs,
+    piiDetected: res.piiDetected
+  };
+}
+
+function redactSchemaDescriptions(
+  node: unknown,
+  totalCounts: PiiCounts,
+  depth: number
+): { node: unknown; piiDetected: boolean } {
+  if (depth > MAX_SANITIZE_DEPTH) {
+    throw new UnsafeGuardrailPayloadError(
+      "JSON Schema nesting exceeds maximum safe sanitization depth."
+    );
+  }
+  if (!isPlainObject(node)) {
+    return { node, piiDetected: false };
+  }
+
+  let detected = false;
+  const out: Record<string, unknown> = {};
+
+  for (const [key, value] of Object.entries(node)) {
+    if (SCHEMA_DESCRIPTIVE_KEYS.has(key) && typeof value === "string") {
+      const res = redactTextPii(value);
+      if (res.piiDetected) {
+        detected = true;
+        addCounts(totalCounts, res.counts);
+      }
+      out[key] = res.text;
+    } else if (SCHEMA_MAP_KEYS.has(key) && isPlainObject(value)) {
+      const mapOut: Record<string, unknown> = {};
+      for (const [childKey, childVal] of Object.entries(value)) {
+        const res = redactSchemaDescriptions(childVal, totalCounts, depth + 1);
+        if (res.piiDetected) detected = true;
+        mapOut[childKey] = res.node;
+      }
+      out[key] = mapOut;
+    } else if (SCHEMA_SUB_KEYS.has(key) && isPlainObject(value)) {
+      const res = redactSchemaDescriptions(value, totalCounts, depth + 1);
+      if (res.piiDetected) detected = true;
+      out[key] = res.node;
+    } else if (key === "items") {
+      if (Array.isArray(value)) {
+        out[key] = value.map((item) => {
+          const res = redactSchemaDescriptions(item, totalCounts, depth + 1);
+          if (res.piiDetected) detected = true;
+          return res.node;
+        });
+      } else if (isPlainObject(value)) {
+        const res = redactSchemaDescriptions(value, totalCounts, depth + 1);
+        if (res.piiDetected) detected = true;
+        out[key] = res.node;
+      } else {
+        out[key] = value;
+      }
+    } else if (SCHEMA_ARRAY_KEYS.has(key) && Array.isArray(value)) {
+      out[key] = value.map((item) => {
+        const res = redactSchemaDescriptions(item, totalCounts, depth + 1);
+        if (res.piiDetected) detected = true;
+        return res.node;
+      });
+    } else {
+      // Preserve identifiers, keys, types, required, enum, const, default, $ref, pattern verbatim.
+      out[key] = value;
+    }
+  }
+
+  return { node: out, piiDetected: detected };
+}
+
 /**
- * Redacts supported text contents across all messages without mutating the input request.
+ * Redacts supported text fields across the request (messages, refusal, tool-call arguments,
+ * tool/schema descriptions, message names, and user field) without mutating the input object.
  */
 export function redactRequestPii(
   request: ChatCompletionRequest
@@ -153,25 +328,91 @@ export function redactRequestPii(
   const totalCounts: PiiCounts = { email: 0, aadhaar: 0, pan: 0, phone: 0 };
   let piiDetected = false;
 
-  const messages: ChatMessage[] = request.messages.map((msg) => {
-    if (typeof msg.content !== "string") {
-      return { ...msg };
-    }
-    const res = redactTextPii(msg.content);
+  const applyText = (value: string): string => {
+    const res = redactTextPii(value);
     if (res.piiDetected) {
       piiDetected = true;
-      totalCounts.email += res.counts.email;
-      totalCounts.aadhaar += res.counts.aadhaar;
-      totalCounts.pan += res.counts.pan;
-      totalCounts.phone += res.counts.phone;
+      addCounts(totalCounts, res.counts);
     }
-    return { ...msg, content: res.text } as ChatMessage;
+    return res.text;
+  };
+
+  const messages: ChatMessage[] = request.messages.map((msg) => {
+    const next: Record<string, unknown> = { ...msg };
+    if (typeof msg.content === "string") {
+      next.content = applyText(msg.content);
+    }
+    if (typeof msg.name === "string") {
+      next.name = applyText(msg.name);
+    }
+    if (msg.role === "assistant") {
+      if (typeof msg.refusal === "string") {
+        next.refusal = applyText(msg.refusal);
+      }
+      if (Array.isArray(msg.tool_calls)) {
+        const nextCalls: AssistantToolCall[] = msg.tool_calls.map((tc) => {
+          const argRes = redactToolArgumentsString(tc.function.arguments, totalCounts);
+          if (argRes.piiDetected) {
+            piiDetected = true;
+          }
+          return {
+            ...tc,
+            function: {
+              ...tc.function,
+              arguments: argRes.text
+            }
+          };
+        });
+        next.tool_calls = nextCalls;
+      }
+    }
+    return next as ChatMessage;
   });
+
+  let tools: ChatToolDefinition[] | undefined = request.tools;
+  if (Array.isArray(request.tools)) {
+    tools = request.tools.map((tool) => {
+      const nextFn = { ...tool.function };
+      if (typeof nextFn.description === "string") {
+        nextFn.description = applyText(nextFn.description);
+      }
+      if (nextFn.parameters !== undefined) {
+        const paramRes = redactSchemaDescriptions(nextFn.parameters, totalCounts, 0);
+        if (paramRes.piiDetected) {
+          piiDetected = true;
+        }
+        nextFn.parameters = paramRes.node as Record<string, unknown>;
+      }
+      return { ...tool, function: nextFn };
+    });
+  }
+
+  let responseFormat: ResponseFormat | undefined = request.response_format;
+  if (request.response_format?.type === "json_schema") {
+    const nextSpec = { ...request.response_format.json_schema };
+    if (typeof nextSpec.description === "string") {
+      nextSpec.description = applyText(nextSpec.description);
+    }
+    const schemaRes = redactSchemaDescriptions(nextSpec.schema, totalCounts, 0);
+    if (schemaRes.piiDetected) {
+      piiDetected = true;
+    }
+    nextSpec.schema = schemaRes.node as Record<string, unknown>;
+    responseFormat = {
+      type: "json_schema",
+      json_schema: nextSpec
+    };
+  }
+
+  const user = typeof request.user === "string" ? applyText(request.user) : request.user;
 
   return {
     sanitizedRequest: {
       ...request,
-      messages
+      messages,
+      ...(tools !== undefined ? { tools } : {}),
+      ...(responseFormat !== undefined ? { response_format: responseFormat } : {}),
+      ...(user !== undefined ? { user } : {})
     },
     piiDetected,
     counts: totalCounts

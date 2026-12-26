@@ -26,7 +26,7 @@
 ## M5 Guardrails Notes
 - **PII redaction** runs unconditionally before blocked-topic checks, embeddings, caching, and provider calls (no env toggle needed).
 - **Blocked topics** are read from each authenticated team's `teams.blocked_topics` column (configured via `POST /api/eval/team` or DB provisioning).
-- **JSON Schema validation** uses `@cfworker/json-schema` (Cloudflare Workers compatible, zero `eval`/remote fetch). Max schema size `32,768` bytes, depth `16`, nodes `500`, local `#/...` `$ref` only. `stream: true` with `response_format.type = "json_schema"` returns `400`.
+- **JSON Schema validation** uses `@cfworker/json-schema` plus static regex safety checks (`safe-regex2` + `redos-detector`, `maxSteps: 2500`, `timeout: 200ms`, quantifier bound `<= 64`, zero `eval`/remote fetch) applied to `pattern` and every `patternProperties` key. Max schema size `32,768` bytes, depth `16`, nodes `500`, local `#/...` `$ref` only. `stream: true` with `response_format.type = "json_schema"` returns `400`.
 - No database migration is required for M5 (`usage_ledger` already supports multiple rows per request via `idx_usage_ledger_team_request`).
 
 ## M4 Semantic Cache Configuration

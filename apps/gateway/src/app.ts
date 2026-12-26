@@ -76,7 +76,7 @@ import {
   validateStructuredOutput,
   type CompiledResponseJsonSchema
 } from "./guardrails/json-schema";
-import { redactRequestPii } from "./guardrails/pii";
+import { redactRequestPii, UnsafeGuardrailPayloadError } from "./guardrails/pii";
 import { buildCandidatePlan } from "./routing";
 
 export const DEFAULT_SERVICE_VERSION = "0.1.0";
@@ -619,11 +619,52 @@ export function createApp(options: CreateAppOptions = {}) {
       );
     }
 
+    // M5/M5.1: Redact PII across messages and nested text fields before topic checks, schema compilation,
+    // embeddings, caching, repair prompts, or provider calls.
+    let piiResult;
+    try {
+      piiResult = redactRequestPii(parsed.data);
+    } catch (err) {
+      if (err instanceof UnsafeGuardrailPayloadError) {
+        return c.json(
+          createOpenAiError(err.message, "invalid_request_error", err.code),
+          400
+        );
+      }
+      throw err;
+    }
+    const sanitizedRequest = piiResult.sanitizedRequest;
+
+    // M5/M5.1: Enforce authenticated team's blocked_topics (including nested fields) before schema compile,
+    // RPM, cache, M3 reservation, or inference.
+    let blocked = false;
+    try {
+      blocked = hasBlockedTopic(sanitizedRequest, authResult.policy.blockedTopics);
+    } catch (err) {
+      if (err instanceof UnsafeGuardrailPayloadError) {
+        return c.json(
+          createOpenAiError(err.message, "invalid_request_error", err.code),
+          400
+        );
+      }
+      throw err;
+    }
+    if (blocked) {
+      return c.json(
+        createOpenAiError(
+          "Request blocked by team content policy.",
+          "permission_error",
+          "blocked_topic"
+        ),
+        403
+      );
+    }
+
     let compiledSchema: CompiledResponseJsonSchema | null = null;
-    if (parsed.data.response_format?.type === "json_schema") {
+    if (sanitizedRequest.response_format?.type === "json_schema") {
       const schemaResult = compileResponseJsonSchema(
-        parsed.data.response_format.json_schema.name,
-        parsed.data.response_format.json_schema.schema
+        sanitizedRequest.response_format.json_schema.name,
+        sanitizedRequest.response_format.json_schema.schema
       );
       if (!schemaResult.ok) {
         return c.json(
@@ -637,22 +678,6 @@ export function createApp(options: CreateAppOptions = {}) {
         );
       }
       compiledSchema = schemaResult.compiled;
-    }
-
-    // M5: Redact PII deterministically before blocked-topic checks, embeddings, caching, or provider calls.
-    const piiResult = redactRequestPii(parsed.data);
-    const sanitizedRequest = piiResult.sanitizedRequest;
-
-    // M5: Enforce authenticated team's blocked_topics before RPM, cache, M3 reservation, or inference.
-    if (hasBlockedTopic(sanitizedRequest, authResult.policy.blockedTopics)) {
-      return c.json(
-        createOpenAiError(
-          "Request blocked by team content policy.",
-          "permission_error",
-          "blocked_topic"
-        ),
-        403
-      );
     }
 
     let costProfiles: readonly ProviderCostProfile[];

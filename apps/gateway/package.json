@@ -14,7 +14,9 @@
     "@tomato-ai/contracts": "*",
     "@tomato-ai/db": "*",
     "@tomato-ai/providers": "*",
-    "hono": "^5.0.6"
+    "hono": "^5.0.6",
+    "redos-detector": "^6.1.4",
+    "safe-regex2": "^5.1.2"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261223.1",
