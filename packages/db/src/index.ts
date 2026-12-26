@@ -5,3 +5,4 @@ export * from "./repository";
 export * from "./semantic-cache";
 export * from "./prompts";
 export * from "./evals";
+export * from "./observability";

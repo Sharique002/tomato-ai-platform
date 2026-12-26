@@ -7,6 +7,7 @@ import {
 } from "@tomato-ai/contracts";
 import {
   createPostgresEvalRepository,
+  createPostgresObservabilityRepository,
   createPostgresPromptRepository,
   createPostgresSemanticCacheRepository,
   createPostgresTeamRepository,
@@ -74,7 +75,9 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
         "eval_datasets",
         "eval_dataset_cases",
         "eval_runs",
-        "eval_results"
+        "eval_results",
+        "request_traces",
+        "trace_events"
       ]) {
         expect((await pool.query(`SELECT * FROM ${tbl}`)).rowCount).toBe(0);
       }
@@ -1191,5 +1194,442 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
     expect(failedCheck?.run.summary.error_code).toBe("eval_run_failed");
     expect(failedCheck?.results).toHaveLength(1);
     expect(failedCheck?.results[0]?.combination_key).toBe("A");
+  });
+
+  it("enforces M7 FORCE RLS, append-only grants, composite FK, PG16 PERCENTILE_CONT metrics, spend separation, and SECURITY DEFINER admin queries", async () => {
+    const teamRepo = createPostgresTeamRepository(appDatabaseUrl!);
+    const obsRepo = createPostgresObservabilityRepository(appDatabaseUrl!);
+
+    const teamA = await teamRepo.provisionTeam({
+      name: "pg-m7-team-a",
+      rpmLimit: 60,
+      budgetInr: 500,
+      tokenBudget: 100_000,
+      defaultProvider: "groq",
+      routingPolicy: "fastest"
+    });
+    const teamB = await teamRepo.provisionTeam({
+      name: "pg-m7-team-b",
+      rpmLimit: 60,
+      budgetInr: 250,
+      tokenBudget: 50_000,
+      defaultProvider: "cloudflare-workers-ai",
+      routingPolicy: "cheapest"
+    });
+    createdTeamIds.push(teamA.teamId, teamB.teamId);
+
+    const periodStart = getUtcMonthPeriodStart();
+    const baseMs = Date.now() - 10 * 60_000;
+    const tIso = (offsetMs: number) => new Date(baseMs + offsetMs).toISOString();
+
+    // Persist 3 real traces + 1 synthetic trace for Team A, and 1 trace for Team B
+    const traceA1Id = crypto.randomUUID();
+    const traceA2Id = crypto.randomUUID();
+    const traceA3Id = crypto.randomUUID();
+    const traceASynId = crypto.randomUUID();
+    const traceB1Id = crypto.randomUUID();
+
+    await obsRepo.persistTrace({
+      trace: {
+        id: traceA1Id,
+        teamId: teamA.teamId,
+        requestId: "pg-m7-a1",
+        apiKeyId: teamA.apiKeyId,
+        method: "POST",
+        route: "/v1/chat/completions",
+        statusCode: 200,
+        outcome: "success",
+        environment: "test",
+        serviceVersion: "0.7.0",
+        requestedModel: "auto",
+        resolvedModel: "openai/gpt-oss-20b",
+        provider: "groq",
+        routingMode: "team_policy",
+        routingPolicy: "fastest",
+        fallbackCount: 0,
+        retryCount: 1,
+        cacheStatus: "MISS",
+        isStream: false,
+        isSynthetic: false,
+        latencyMs: 100,
+        providerDurationMs: 85,
+        timeToFirstDataMs: null,
+        promptName: "refund",
+        promptVersion: 1,
+        evalRunId: null,
+        usageAvailable: true,
+        inputTokens: 20,
+        outputTokens: 10,
+        totalTokens: 30,
+        providerMetering: null,
+        accountingOutcome: "completed",
+        errorCode: null,
+        startedAt: tIso(1000),
+        completedAt: tIso(1100)
+      },
+      events: [
+        {
+          id: crypto.randomUUID(),
+          teamId: teamA.teamId,
+          traceId: traceA1Id,
+          sequence: 1,
+          eventType: "request_received",
+          provider: null,
+          model: null,
+          durationMs: null,
+          metadata: {}
+        },
+        {
+          id: crypto.randomUUID(),
+          teamId: teamA.teamId,
+          traceId: traceA1Id,
+          sequence: 2,
+          eventType: "provider_completed",
+          provider: "groq",
+          model: "openai/gpt-oss-20b",
+          durationMs: 85,
+          metadata: { attempt: 2 }
+        }
+      ]
+    });
+
+    await obsRepo.persistTrace({
+      trace: {
+        id: traceA2Id,
+        teamId: teamA.teamId,
+        requestId: "pg-m7-a2",
+        apiKeyId: teamA.apiKeyId,
+        method: "POST",
+        route: "/v1/chat/completions",
+        statusCode: 200,
+        outcome: "success",
+        environment: "test",
+        serviceVersion: "0.7.0",
+        requestedModel: "auto",
+        resolvedModel: "openai/gpt-oss-20b",
+        provider: "groq",
+        routingMode: "team_policy",
+        routingPolicy: "fastest",
+        fallbackCount: 0,
+        retryCount: 0,
+        cacheStatus: "HIT",
+        isStream: false,
+        isSynthetic: false,
+        latencyMs: 200,
+        providerDurationMs: null,
+        timeToFirstDataMs: null,
+        promptName: null,
+        promptVersion: null,
+        evalRunId: null,
+        usageAvailable: false,
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        providerMetering: null,
+        accountingOutcome: "cache_hit",
+        errorCode: null,
+        startedAt: tIso(2000),
+        completedAt: tIso(2200)
+      },
+      events: []
+    });
+
+    await obsRepo.persistTrace({
+      trace: {
+        id: traceA3Id,
+        teamId: teamA.teamId,
+        requestId: "pg-m7-a3",
+        apiKeyId: teamA.apiKeyId,
+        method: "POST",
+        route: "/v1/chat/completions",
+        statusCode: 502,
+        outcome: "error",
+        environment: "test",
+        serviceVersion: "0.7.0",
+        requestedModel: "auto",
+        resolvedModel: "@cf/zai-org/glm-4.7-flash",
+        provider: "cloudflare-workers-ai",
+        routingMode: "team_policy",
+        routingPolicy: "fastest",
+        fallbackCount: 1,
+        retryCount: 0,
+        cacheStatus: "BYPASS",
+        isStream: false,
+        isSynthetic: false,
+        latencyMs: 300,
+        providerDurationMs: null,
+        timeToFirstDataMs: null,
+        promptName: null,
+        promptVersion: null,
+        evalRunId: null,
+        usageAvailable: false,
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        providerMetering: null,
+        accountingOutcome: "failed",
+        errorCode: "upstream_error",
+        startedAt: tIso(3000),
+        completedAt: tIso(3300)
+      },
+      events: []
+    });
+
+    await obsRepo.persistTrace({
+      trace: {
+        id: traceASynId,
+        teamId: teamA.teamId,
+        requestId: "pg-m7-asyn",
+        apiKeyId: teamA.apiKeyId,
+        method: "POST",
+        route: "/v1/chat/completions",
+        statusCode: 200,
+        outcome: "success",
+        environment: "test",
+        serviceVersion: "0.7.0",
+        requestedModel: "auto",
+        resolvedModel: "openai/gpt-oss-20b",
+        provider: "groq",
+        routingMode: "team_policy",
+        routingPolicy: "fastest",
+        fallbackCount: 0,
+        retryCount: 0,
+        cacheStatus: "BYPASS",
+        isStream: false,
+        isSynthetic: true,
+        latencyMs: 9999,
+        providerDurationMs: 9999,
+        timeToFirstDataMs: null,
+        promptName: null,
+        promptVersion: null,
+        evalRunId: null,
+        usageAvailable: false,
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        providerMetering: null,
+        accountingOutcome: null,
+        errorCode: null,
+        startedAt: tIso(4000),
+        completedAt: tIso(13999)
+      },
+      events: []
+    });
+
+    await obsRepo.persistTrace({
+      trace: {
+        id: traceB1Id,
+        teamId: teamB.teamId,
+        requestId: "pg-m7-b1",
+        apiKeyId: teamB.apiKeyId,
+        method: "POST",
+        route: "/v1/chat/completions",
+        statusCode: 200,
+        outcome: "success",
+        environment: "test",
+        serviceVersion: "0.7.0",
+        requestedModel: "auto",
+        resolvedModel: "@cf/zai-org/glm-4.7-flash",
+        provider: "cloudflare-workers-ai",
+        routingMode: "team_policy",
+        routingPolicy: "cheapest",
+        fallbackCount: 0,
+        retryCount: 0,
+        cacheStatus: "MISS",
+        isStream: false,
+        isSynthetic: false,
+        latencyMs: 400,
+        providerDurationMs: 350,
+        timeToFirstDataMs: null,
+        promptName: null,
+        promptVersion: null,
+        evalRunId: null,
+        usageAvailable: true,
+        inputTokens: 12,
+        outputTokens: 8,
+        totalTokens: 20,
+        providerMetering: { neurons: 1.5 },
+        accountingOutcome: "completed",
+        errorCode: null,
+        startedAt: tIso(5000),
+        completedAt: tIso(5400)
+      },
+      events: []
+    });
+
+    // Seed authoritative usage ledger entries for Team A (one priced, one reservation_estimate)
+    const r1 = await teamRepo.reserveTeamBudget({
+      teamId: teamA.teamId,
+      apiKeyId: teamA.apiKeyId,
+      requestId: "pg-m7-a1",
+      stream: false,
+      reserveTokens: 100,
+      reserveCostInr: "0.500000",
+      enforceInr: true,
+      pricingSource: "pg-test-fixture",
+      pricingEffectiveDate: "2026-12-27",
+      exchangeRateUsdToInr: "84.0000"
+    });
+    if (!r1.allowed) throw new Error("expected r1 allowed");
+    await teamRepo.settleUsage({
+      teamId: teamA.teamId,
+      ledgerId: r1.ledgerId,
+      outcome: "completed",
+      provider: "groq",
+      model: "openai/gpt-oss-20b",
+      inputTokens: 20,
+      outputTokens: 10,
+      totalTokens: 30,
+      estimatedCostInr: "0.250000",
+      pricingSource: "pg-test-fixture",
+      pricingEffectiveDate: "2026-12-27",
+      exchangeRateUsdToInr: "84.0000"
+    });
+    const r2 = await teamRepo.reserveTeamBudget({
+      teamId: teamA.teamId,
+      apiKeyId: teamA.apiKeyId,
+      requestId: "pg-m7-a-est",
+      stream: false,
+      reserveTokens: 50,
+      reserveCostInr: "0.150000",
+      enforceInr: true,
+      pricingSource: "pg-test-fixture",
+      pricingEffectiveDate: "2026-12-27",
+      exchangeRateUsdToInr: "84.0000"
+    });
+    if (!r2.allowed) throw new Error("expected r2 allowed");
+    await teamRepo.settleUsage({
+      teamId: teamA.teamId,
+      ledgerId: r2.ledgerId,
+      outcome: "completed_usage_unavailable",
+      provider: "cloudflare-workers-ai",
+      model: "@cf/zai-org/glm-4.7-flash",
+      unavailableEstimateTokens: 50,
+      unavailableEstimateCostInr: "0.150000"
+    });
+
+    // Append-only enforcement, composite FK cross-team denial, pooled connection reset & index plan check
+    const pool = new pg.Pool({ connectionString: appDatabaseUrl, max: 1 });
+    try {
+      const client = await pool.connect();
+      try {
+        // Each failing statement runs inside its own transaction so PG never masks subsequent errors with 25P02.
+        await expect(
+          withTenantTransaction(client, teamA.teamId, (tx) =>
+            tx.query(`UPDATE request_traces SET outcome = 'error' WHERE id = $1::uuid`, [traceA1Id])
+          )
+        ).rejects.toMatchObject({ code: "42501" });
+        await expect(
+          withTenantTransaction(client, teamA.teamId, (tx) =>
+            tx.query(`DELETE FROM request_traces WHERE id = $1::uuid`, [traceA1Id])
+          )
+        ).rejects.toMatchObject({ code: "42501" });
+        await expect(
+          withTenantTransaction(client, teamA.teamId, (tx) =>
+            tx.query(`UPDATE trace_events SET event_type = 'x' WHERE trace_id = $1::uuid`, [traceA1Id])
+          )
+        ).rejects.toMatchObject({ code: "42501" });
+        await expect(
+          withTenantTransaction(client, teamA.teamId, (tx) =>
+            tx.query(`DELETE FROM trace_events WHERE trace_id = $1::uuid`, [traceA1Id])
+          )
+        ).rejects.toMatchObject({ code: "42501" });
+        // Composite FK prevents inserting Team A event referencing Team B trace_id (even inside valid Team A tenant txn)
+        await expect(
+          withTenantTransaction(client, teamA.teamId, (tx) =>
+            tx.query(
+              `INSERT INTO trace_events (id, team_id, trace_id, sequence, event_type, metadata)
+               VALUES ($1::uuid, $2::uuid, $3::uuid, 1, 'request_received', '{}'::jsonb)`,
+              [crypto.randomUUID(), teamA.teamId, traceB1Id]
+            )
+          )
+        ).rejects.toMatchObject({ code: "23503" });
+
+        await withTenantTransaction(client, teamA.teamId, async (tx) => {
+          await tx.query("SET LOCAL enable_seqscan = off");
+          const plan = await tx.query<{ "QUERY PLAN": string }>(
+            `EXPLAIN SELECT id FROM request_traces WHERE team_id = $1::uuid ORDER BY started_at DESC, id DESC LIMIT 25`,
+            [teamA.teamId]
+          );
+          const planText = plan.rows.map((r) => r["QUERY PLAN"]).join("\n");
+          expect(planText).toContain("idx_request_traces_team_started");
+        });
+
+        // Pooled connection reuse must not retain Team A context
+        const postPool = await client.query(`SELECT id FROM request_traces WHERE team_id = $1::uuid`, [teamA.teamId]);
+        expect(postPool.rowCount).toBe(0);
+      } finally {
+        client.release();
+      }
+    } finally {
+      await pool.end();
+    }
+
+    const filter = {
+      startIso: new Date(baseMs - 60_000).toISOString(),
+      endIso: new Date(Date.now() + 60_000).toISOString()
+    };
+
+    // Team A overview excludes synthetic 9999ms row and computes PG16 PERCENTILE_CONT
+    const ovA = await obsRepo.getTeamOverview(teamA.teamId, filter);
+    expect(ovA.total_requests).toBe(3);
+    expect(ovA.p50_latency_ms).toBe(200);
+    expect(ovA.cache_hits).toBe(1);
+    expect(ovA.cache_misses).toBe(1);
+    expect(ovA.cache_bypasses).toBe(1);
+    expect(ovA.cache_hit_rate_pct).toBe(50);
+    expect(ovA.estimated_spend_inr).toBe("0.250000");
+
+    // Cross-tenant detail read returns null
+    expect(await obsRepo.getTeamTraceDetail(teamA.teamId, traceB1Id)).toBeNull();
+    const detailA1 = await obsRepo.getTeamTraceDetail(teamA.teamId, traceA1Id);
+    expect(detailA1?.events.map((e) => e.sequence)).toEqual([1, 2]);
+
+    // Keyset pagination
+    const page1 = await obsRepo.listTeamTraces(teamA.teamId, { ...filter, limit: 2 });
+    expect(page1.traces).toHaveLength(2);
+    expect(page1.next_cursor).not.toBeNull();
+    const decoded = Buffer.from(
+      page1.next_cursor!.replace(/-/g, "+").replace(/_/g, "/"),
+      "base64"
+    ).toString("utf8");
+    const sep = decoded.lastIndexOf("|");
+    const page2 = await obsRepo.listTeamTraces(teamA.teamId, {
+      ...filter,
+      limit: 2,
+      cursorStartedAt: decoded.slice(0, sep),
+      cursorId: decoded.slice(sep + 1)
+    });
+    expect(page2.traces).toHaveLength(1);
+    expect(page2.next_cursor).toBeNull();
+
+    // Spend visibility separates provider-reported vs reservation estimate vs unpriced Team B (null)
+    const budgetA = await obsRepo.getTeamBudgetStatus(teamA.teamId, periodStart);
+    expect(budgetA?.tokens_used_provider_reported).toBe(30);
+    expect(budgetA?.tokens_used_estimated).toBe(50);
+    expect(budgetA?.spend_inr_estimated_from_reported).toBe("0.250000");
+    expect(budgetA?.spend_inr_reservation_estimate).toBe("0.150000");
+    const budgetB = await obsRepo.getTeamBudgetStatus(teamB.teamId, periodStart);
+    expect(budgetB?.spend_inr_estimated_from_reported).toBeNull();
+    expect(budgetB?.pricing_available).toBe(false);
+
+    // Timeseries, providers, models
+    const tsA = await obsRepo.getTeamTimeseries(teamA.teamId, filter);
+    expect(tsA.bucket_unit).toBe("hour");
+    expect(tsA.points.reduce((s, p) => s + p.total_requests, 0)).toBe(3);
+    expect((await obsRepo.getTeamProviders(teamA.teamId, filter)).length).toBeGreaterThanOrEqual(2);
+    expect((await obsRepo.getTeamModels(teamA.teamId, filter)).length).toBeGreaterThanOrEqual(2);
+
+    // Admin SECURITY DEFINER cross-team queries via restricted tomato_app
+    const adminOv = await obsRepo.getAdminOverview(filter);
+    expect(adminOv.total_requests).toBeGreaterThanOrEqual(4);
+    const adminTeams = await obsRepo.getAdminTeams(periodStart, filter);
+    expect(adminTeams.some((t) => t.team_id === teamA.teamId)).toBe(true);
+    expect(adminTeams.some((t) => t.team_id === teamB.teamId)).toBe(true);
+    expect((await obsRepo.getAdminProviders(filter)).length).toBeGreaterThanOrEqual(2);
+    expect((await obsRepo.getAdminModels(filter)).length).toBeGreaterThanOrEqual(2);
+    const adminTraces = await obsRepo.listAdminTraces({ ...filter, teamId: teamB.teamId });
+    expect(adminTraces.traces.some((t) => t.id === traceB1Id)).toBe(true);
+    expect(adminTraces.traces.every((t) => t.team_id === teamB.teamId)).toBe(true);
   });
 });

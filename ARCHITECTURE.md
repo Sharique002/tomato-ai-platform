@@ -13,36 +13,38 @@
 |---|---|---|
 | **M1** | Gateway, provider integration, streaming, tools and team API keys | Locally verified & CI green (Neon/Hyperdrive pending) |
 | **M2** | Routing, fallback, retries, circuit breakers and chaos | Implemented, mock-tested & CI green |
-| **M3** | Team budgets, token limits and RPM limits | Locally verified & CI green |
+| **M3 / M3.1** | Team budgets, token limits and RPM limits | Locally verified & CI green |
 | **M4** | Tenant-isolated semantic cache | Complete locally & CI green (`38d0a58`, run `51957353698`) |
-| **M5/M5.1** | PII redaction, blocked topics, nested-field hardening & JSON Schema guardrails | Complete & CI green (`1185cee`, `d5060c2`) |
-| **M6** | Prompt registry, datasets, evaluations and promotion | Implemented & locally verified (unit + PG16 `tomato_app` RLS) |
-| **M7** | Tracing, metrics, dashboard and spend visibility | Not started |
+| **M5 / M5.1** | PII redaction, blocked topics, nested-field hardening & JSON Schema guardrails | Complete & CI green (`1185cee`, `d5060c2`) |
+| **M6 / M6.1** | Prompt registry, datasets, evaluations, promotion & reliability hardening | Complete & CI green (`4f1ba10` / `51990003779`, `694a2e9` / `52010679562`) |
+| **M7** | Tracing, metrics, dashboard and spend visibility | Implemented & locally verified (unit + PG16 `tomato_app` RLS) |
 | **M8** | Refund-resolution reference agent | Not started |
 
-## M6 Prompt Registry & Evaluation Engine (`0005_prompt_registry_evaluations.sql`)
+## M7 Observability, Tracing, Metrics & Spend Visibility (`0006_observability_tracing.sql`)
 
-### Database Schema & Tenant Isolation (14 RLS-forced tenant tables total)
-- **M6 tables (all `ENABLE` + `FORCE ROW LEVEL SECURITY` via `app.current_team_id`):** `prompt_templates`, `prompt_versions`, `prompt_deployments`, `eval_datasets`, `eval_dataset_cases`, `eval_runs`, `eval_results`.
-- Composite foreign keys include `team_id` (and `prompt_id` / `dataset_id`) so cross-team references are impossible at the schema level.
-- **Immutability:** `prompt_versions` grants `SELECT, INSERT` only to `tomato_app` (no `UPDATE`/`DELETE`) **plus** trigger `trg_prompt_versions_immutable` raising `55000` on any `UPDATE`.
-- **Transactional Promotion:** `promotePromptVersion()` locks `prompt_templates FOR UPDATE`, flips `is_active = FALSE` on the prior active row in `prompt_deployments`, and inserts a new active row (partial unique index `idx_prompt_deployments_one_active` enforces at most one active version while keeping full promotion history).
+### Database Schema & Tenant Isolation (16 RLS-forced tenant tables total)
+- **Tables:** `request_traces` and `trace_events`, linked via composite foreign key `(trace_id, team_id)` referencing `request_traces(id, team_id)` so cross-team event insertion is impossible at the database level.
+- **RLS & Append-Only Grants:** Both tables enforce `ENABLE` + `FORCE ROW LEVEL SECURITY` scoped to `app.current_team_id`. `tomato_app` holds `SELECT, INSERT` only — no `UPDATE` or `DELETE` privileges (`42501`).
+- **Indexes:** `idx_request_traces_team_started`, `idx_request_traces_started`, `idx_request_traces_team_provider_started`, `idx_request_traces_team_model_started`, `idx_request_traces_team_request_id`, `idx_request_traces_created_at`, `idx_trace_events_team_trace_seq`.
+- **Platform-Admin Read-Only Functions:** 5 `SECURITY DEFINER` SQL functions (`SET search_path = public, pg_temp`): `app_admin_observability_overview`, `app_admin_observability_teams`, `app_admin_observability_providers`, `app_admin_observability_models`, `app_admin_list_traces`. `tomato_app` remains `NOBYPASSRLS`; it can invoke these only after the gateway verifies `TOMATO_ADMIN_API_KEY` in constant time.
+  - **Remote Neon caveat:** Locally `tomato` owns these functions with `rolsuper=t, rolbypassrls=t`. On Neon (where standard owners may lack `BYPASSRLS`), provision a dedicated `BYPASSRLS` definer role or separate `ADMIN_DATABASE_URL` so admin cross-team functions do not return empty rows under `FORCE RLS`.
 
-### Safe Prompt Rendering & Chat Completions Integration
-- `apps/gateway/src/prompts/renderer.ts` performs **single-pass** deterministic `{{var}}` substitution (no `eval`, no `new Function`, no recursive re-interpolation).
-- Rejects unclosed `{{`, stray `}}`, nested braces, invalid identifiers, undeclared placeholders, missing required variables, unknown variables, wrong primitive types (`string`/`number`/`boolean` only), templates `> 32 KB`, variable values `> 8 KB`, and rendered output `> 64 KB`.
-- `POST /v1/chat/completions` accepts optional `prompt: { name, version?, variables }` (mutually exclusive with `messages` — supplying both returns `400 ambiguous_prompt_input`). When `version` is omitted, the active version is resolved dynamically from PostgreSQL (no redeploy needed). Diagnostic headers `x-tomato-prompt-name` and `x-tomato-prompt-version` are attached on both JSON and SSE responses. Rendered messages flow straight through M5.1 → M5 → M4 → M3 → M2.
+### Tracing & Async Persistence Pipeline
+- Every authenticated `POST /v1/chat/completions` call generates an independent trace UUID (`crypto.randomUUID()`), preserving the client/middleware `x-request-id` without assuming uniqueness.
+- Unauthenticated calls lack a `team_id` and are not inserted into tenant-scoped `request_traces` (preventing orphan rows).
+- **Sensitive data exclusion:** `TraceAccumulator` (`apps/gateway/src/observability/tracer.ts`) never stores raw prompts, messages, API keys, authorization headers, raw provider error bodies, or embeddings. Metadata keys matching sensitive patterns are dropped, strings are PII-redacted and truncated (`<= 160` chars), metadata payloads are capped at `1024` bytes, and traces are capped at `50` chronological events.
+- **M2 integration:** `packages/providers/src/resilience/retry.ts` exposes an optional backward-compatible `onTraceEvent` hook capturing `provider_attempt`, `provider_failed`, `provider_retry`, `provider_fallback`, `provider_circuit_skipped`, `provider_chaos_injected`, and `provider_completed`.
+- **SSE streaming:** Zero additional buffering. `time_to_first_data_ms` (TTFD) is captured immediately after `executeStreamWithResilience` opens on the first valid SSE event (`stream_first_data`); final latency, usage, and `stream_completed`/`stream_cancelled`/`provider_failed` + `usage_settled` flush inside `onStreamComplete`.
+- **Eventual consistency:** Trace writes run asynchronously via Cloudflare `executionCtx.waitUntil` (or injectable `traceScheduler` in deterministic tests). Persistence failures fail open (zero response impact, zero unhandled rejections, counted in isolate-local `getTracePersistFailureCount()`).
 
-### Evaluation Datasets, 4-Way A/B Matrix & Metrics
-- Deterministic rules (no LLM-as-judge): `exact_normalized`, `contains`, `json_schema` (validated at case-creation time via M5.1 `compileResponseJsonSchema`, including regex safety).
-- Bounded sequential matrix (`<= 5` cases/run, max `20` generations): **A** (`version_a` × `model_a`), **B** (`version_a` × `model_b`), **C** (`version_b` × `model_a`), **D** (`version_b` × `model_b`). One failing case records `status = "error"` without aborting unrelated combinations.
-- Metrics (`apps/gateway/src/evals/metrics.ts`): `accuracy_pct = passed_cases / total_cases * 100`, `avg_latency_ms`, nearest-rank `p50_latency_ms` / `p95_latency_ms`, token totals (`null` if any case lacked usage), and `estimated_cost_inr` (`null` when mock or when usage/pricing is unavailable). `latency_source` (`simulated` | `measured`) and `cost_source` (`mock` | `estimated` | `unavailable`) keep mock and live data strictly separated.
+### Metrics, Authoritative Spend & Dashboard
+- All percentiles (`PERCENTILE_CONT(0.5)` / `PERCENTILE_CONT(0.95)`) and aggregates run inside PostgreSQL SQL and exclude `is_synthetic = TRUE`.
+- **Spend visibility** reads strictly from authoritative `teams`, `team_usage_periods`, and `usage_ledger` — never inventing prices, FX rates, or invoices. Reported-usage estimated INR cost (`null` when unpriced), reservation-derived estimated usage (for `completed_usage_unavailable`), and currently reserved spend remain strictly separated.
+- **Dashboard (`GET /dashboard`):** Self-contained zero-dependency HTML/CSS/JS with strict CSP (`default-src 'none'; ...; connect-src 'self'`), `cache-control: no-store`, `x-content-type-options: nosniff`, and safe DOM rendering (`createElement` + `textContent` only). API keys stay strictly in JavaScript page memory via password input (never `localStorage`, `sessionStorage`, cookies, or URLs).
+- **Retention:** Explicit opt-in script `scripts/db-prune-traces.mjs` (`--days 30`, `--dry-run`, `--team-id`) prunes `request_traces` (cascading `trace_events`) without ever touching `usage_ledger` or `team_usage_periods`.
 
-### Accounting & Security Modes
-- **Mock mode (default, `mode: "mock"`):** runs safe rendering, M5/M5.1 PII redaction, and blocked-topic enforcement locally with a deterministic mock runner (zero network calls, zero quota spent, **zero writes** to authoritative `usage_ledger`, `cost_source = "mock"`, `estimated_cost_inr = null`).
-- **Live mode (`mode: "live"`):** blocked (`403 live_eval_disabled`) unless operator explicitly sets `ENABLE_LIVE_EVAL_RUNS="true"`. Invokes `app.request("/v1/chat/completions", ...)` directly so every generation passes through M2 routing, M3 RPM/budget reservation & settlement (exactly once per call), M4 cache eligibility, and M5/M5.1 guardrails + repair accounting.
-
-## Preserved M1–M5.1 Notes
-- M5.1 nested-field PII redaction, blocked-topic scanning, and static regex safety (`safe-regex2` + `redos-detector`, `maxSteps: 2500`, `timeout: 200ms`) remain unchanged and protect rendered prompt messages as well.
+## Preserved M1–M6.1 Notes
+- M6/M6.1: `MAX_EVAL_CASES_PER_DATASET = 50` enforced transactionally under `FOR UPDATE`; evaluation runs transition to `failed` with `completed_at` on unrecoverable errors while preserving partial results; `prompt_versions` immutability enforced by both minimal grants (`42501`) and trigger `trg_prompt_versions_immutable` (`55000`).
+- M5.1 nested-field PII redaction, blocked-topic scanning, and static regex safety (`safe-regex2` + `redos-detector`, `maxSteps: 2500`, `timeout: 200ms`) remain unchanged.
 - M4 semantic cache continues bypassing PII-bearing and `response_format` requests.
-- Circuit breaker and EWMA latency tracker remain isolate-local; Neon Free + Hyperdrive deployment and live Cloudflare embedding verification remain pending.
+- Circuit breaker, EWMA latency tracker, and `persistFailureCounter` remain isolate-local; Neon Free + Hyperdrive deployment and live Cloudflare embedding verification remain pending.

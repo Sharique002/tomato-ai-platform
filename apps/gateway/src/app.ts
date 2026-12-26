@@ -17,6 +17,7 @@ import {
 } from "@tomato-ai/contracts";
 import {
   createPostgresEvalRepository,
+  createPostgresObservabilityRepository,
   createPostgresPromptRepository,
   createPostgresSemanticCacheRepository,
   createPostgresTeamRepository,
@@ -24,6 +25,7 @@ import {
   hashApiKey,
   isValidApiKeyFormat,
   type EvalRepository,
+  type ObservabilityRepository,
   type PromptRepository,
   type SemanticCacheRepository,
   type TeamRepository,
@@ -84,6 +86,14 @@ import {
 import { redactRequestPii, UnsafeGuardrailPayloadError } from "./guardrails/pii";
 import type { EvalMockRunner } from "./evals/mock-runner";
 import { registerM6Routes } from "./m6-routes";
+import { registerObservabilityRoutes } from "./observability/routes";
+import {
+  TraceAccumulator,
+  scheduleTracePersist,
+  type ExecutionContextLike,
+  type TraceFinalizeInput,
+  type TraceScheduler
+} from "./observability/tracer";
 import { PromptRenderError, renderPromptMessages } from "./prompts/renderer";
 import { buildCandidatePlan } from "./routing";
 
@@ -113,11 +123,11 @@ export const IMPLEMENTED_CAPABILITIES = [
   "inr-budget-accounting",
   "semantic-cache-pgvector",
   "pii-redaction-and-guardrails",
-  "prompt-registry-and-evaluations"
+  "prompt-registry-and-evaluations",
+  "tracing-dashboard-and-spend"
 ] as const;
 
 export const NOT_IMPLEMENTED_CAPABILITIES = [
-  "tracing-dashboard-and-spend",
   "refund-resolution-agent",
   "embeddings-endpoint",
   "models-endpoint"
@@ -130,6 +140,8 @@ export interface CreateAppOptions {
   semanticCacheRepository?: SemanticCacheRepository;
   promptRepository?: PromptRepository;
   evalRepository?: EvalRepository;
+  observabilityRepository?: ObservabilityRepository;
+  traceScheduler?: TraceScheduler;
   evalMockRunner?: EvalMockRunner;
   circuitBreaker?: ProviderCircuitBreaker;
   latencyTracker?: ProviderLatencyTracker;
@@ -273,6 +285,19 @@ export function createApp(options: CreateAppOptions = {}) {
     return createPostgresEvalRepository(connectionString);
   };
 
+  const getObservabilityRepository = (
+    env: GatewayBindings
+  ): ObservabilityRepository | null => {
+    if (options.observabilityRepository) {
+      return options.observabilityRepository;
+    }
+    const connectionString = resolveDatabaseConnectionString(env);
+    if (!connectionString) {
+      return null;
+    }
+    return createPostgresObservabilityRepository(connectionString);
+  };
+
   type AuthenticatedResult = Exclude<
     Awaited<ReturnType<TeamRepository["authenticateApiKeyHash"]>>,
     { status: "invalid" } | { status: "revoked" }
@@ -385,7 +410,7 @@ export function createApp(options: CreateAppOptions = {}) {
     return c.json({
       service: "tomato-ai-gateway",
       version,
-      status: "phase_07_prompt_registry_and_evals",
+      status: "phase_08_observability",
       databaseConfigured: Boolean(
         options.teamRepository || resolveDatabaseConnectionString(env)
       ),
@@ -407,6 +432,9 @@ export function createApp(options: CreateAppOptions = {}) {
         cacheStats: "GET /api/cache/stats (auth, team-scoped)",
         prompts: "POST/GET /api/prompts, /:name, /:name/versions, /:name/active, /:name/promote (auth)",
         evals: "POST/GET /api/eval/datasets, /:id/cases, /api/eval/runs, /:id (auth; mock default)",
+        observability: "GET /api/observability/{overview,timeseries,providers,models,budget}, /api/traces, /api/traces/:trace_id (auth)",
+        adminObservability: "GET /api/admin/observability/{overview,teams,providers,models}, /api/admin/traces (TOMATO_ADMIN_API_KEY)",
+        dashboard: "GET /dashboard (authenticated browser UI)",
         models: "GET /v1/models (501 not implemented)",
         embeddings: "POST /v1/embeddings (501 not implemented)",
         evalProviders: "GET /api/eval/providers (requires ENABLE_EVAL_ENDPOINTS=true)",
@@ -568,6 +596,17 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
+  registerObservabilityRoutes({
+    app,
+    authenticateRequest: async (authHeader, env) => {
+      const outcome = await authenticateRequest(authHeader, env);
+      if (!outcome.ok) return outcome;
+      return { ok: true, auth: { teamId: outcome.auth.teamId, apiKeyId: outcome.auth.apiKeyId } };
+    },
+    getObservabilityRepository,
+    clock
+  });
+
   registerM6Routes({
     app,
     authenticateRequest: async (authHeader, env) => {
@@ -704,9 +743,41 @@ export function createApp(options: CreateAppOptions = {}) {
     }
     const repo = authOutcome.repo;
     const authResult = authOutcome.auth;
+    const obsRepo = getObservabilityRepository(env);
+    const trace = new TraceAccumulator({
+      teamId: authResult.teamId,
+      apiKeyId: authResult.apiKeyId,
+      requestId,
+      method: c.req.method,
+      route: c.req.path,
+      environment: resolveGatewayEnvironment(env.ENVIRONMENT),
+      serviceVersion: env.SERVICE_VERSION ?? DEFAULT_SERVICE_VERSION,
+      startedAtMs: nowMs
+    });
+    trace.record({ type: "request_received" });
+    trace.record({ type: "authentication_success" });
+    const getExecCtx = (): ExecutionContextLike | null => {
+      try {
+        return c.executionCtx;
+      } catch {
+        return null;
+      }
+    };
+    const flushTrace = (finalizeInput: TraceFinalizeInput): void => {
+      scheduleTracePersist({
+        getExecutionCtx: getExecCtx,
+        scheduler: options.traceScheduler,
+        repo: obsRepo,
+        payload: trace.finalize({
+          ...finalizeInput,
+          completedAtMs: finalizeInput.completedAtMs ?? clock()
+        })
+      });
+    };
 
     const chaosDirective = parseChaosHeader(c.req.header(CHAOS_HEADER_NAME));
     if ("invalidReason" in chaosDirective) {
+      flushTrace({ statusCode: 400, outcome: "error", errorCode: "invalid_chaos_header" });
       return c.json(
         createOpenAiError(
           chaosDirective.invalidReason,
@@ -728,6 +799,8 @@ export function createApp(options: CreateAppOptions = {}) {
     try {
       body = await c.req.json();
     } catch {
+      trace.record({ type: "request_validation_failed", metadata: { error_code: "invalid_json" } });
+      flushTrace({ statusCode: 400, outcome: "error", errorCode: "invalid_json" });
       return c.json(
         createOpenAiError(
           "Request body must be valid JSON.",
@@ -738,6 +811,13 @@ export function createApp(options: CreateAppOptions = {}) {
       );
     }
 
+    if (typeof body === "object" && body !== null && !Array.isArray(body)) {
+      const rawModel = (body as Record<string, unknown>).model;
+      if (typeof rawModel === "string") {
+        trace.requestedModel = rawModel;
+      }
+    }
+
     let requestCandidate: unknown = body;
     let resolvedPromptMeta: { name: string; version: number } | null = null;
     if (typeof body === "object" && body !== null && !Array.isArray(body)) {
@@ -745,6 +825,8 @@ export function createApp(options: CreateAppOptions = {}) {
       const hasPrompt = Object.prototype.hasOwnProperty.call(obj, "prompt") && obj.prompt !== undefined;
       const hasMessages = Object.prototype.hasOwnProperty.call(obj, "messages") && obj.messages !== undefined;
       if (hasPrompt && hasMessages) {
+        trace.record({ type: "request_validation_failed", metadata: { error_code: "ambiguous_prompt_input" } });
+        flushTrace({ statusCode: 400, outcome: "error", errorCode: "ambiguous_prompt_input" });
         return c.json(
           createOpenAiError(
             "Provide either messages or prompt, not both.",
@@ -757,6 +839,8 @@ export function createApp(options: CreateAppOptions = {}) {
       if (hasPrompt) {
         const promptRefParsed = ChatPromptReferenceSchema.safeParse(obj.prompt);
         if (!promptRefParsed.success) {
+          trace.record({ type: "request_validation_failed", metadata: { error_code: "schema_validation_failed" } });
+          flushTrace({ statusCode: 400, outcome: "error", errorCode: "schema_validation_failed" });
           return c.json(
             createOpenAiError(
               promptRefParsed.error.issues[0]?.message ?? "Invalid prompt reference.",
@@ -769,6 +853,7 @@ export function createApp(options: CreateAppOptions = {}) {
         }
         const promptRepo = getPromptRepository(env);
         if (!promptRepo) {
+          flushTrace({ statusCode: 503, outcome: "error", errorCode: "database_not_configured" });
           return c.json(
             createOpenAiError(
               "Database is not configured for prompt resolution.",
@@ -792,6 +877,7 @@ export function createApp(options: CreateAppOptions = {}) {
                   promptRefParsed.data.name
                 );
         } catch {
+          flushTrace({ statusCode: 500, outcome: "error", errorCode: "prompt_registry_backend_error" });
           return c.json(
             createOpenAiError(
               "Prompt registry backend error.",
@@ -802,13 +888,16 @@ export function createApp(options: CreateAppOptions = {}) {
           );
         }
         if (!resolvedPrompt) {
+          const code =
+            promptRefParsed.data.version !== undefined
+              ? "prompt_version_not_found"
+              : "prompt_not_found";
+          flushTrace({ statusCode: 404, outcome: "error", errorCode: code });
           return c.json(
             createOpenAiError(
               "Requested prompt or version was not found.",
               "not_found_error",
-              promptRefParsed.data.version !== undefined
-                ? "prompt_version_not_found"
-                : "prompt_not_found"
+              code
             ),
             404
           );
@@ -823,6 +912,7 @@ export function createApp(options: CreateAppOptions = {}) {
           });
         } catch (err) {
           if (err instanceof PromptRenderError) {
+            flushTrace({ statusCode: 400, outcome: "error", errorCode: err.code });
             return c.json(
               createOpenAiError(err.message, "invalid_request_error", err.code, "prompt.variables"),
               400
@@ -836,6 +926,15 @@ export function createApp(options: CreateAppOptions = {}) {
           name: resolvedPrompt.prompt.name,
           version: resolvedPrompt.version.version
         };
+        trace.promptName = resolvedPromptMeta.name;
+        trace.promptVersion = resolvedPromptMeta.version;
+        trace.record({
+          type: "prompt_resolved",
+          metadata: {
+            name: resolvedPromptMeta.name,
+            version: resolvedPromptMeta.version
+          }
+        });
       }
     }
 
@@ -851,6 +950,8 @@ export function createApp(options: CreateAppOptions = {}) {
         firstIssue && firstIssue.path.length > 0
           ? firstIssue.path.join(".")
           : null;
+      trace.record({ type: "request_validation_failed", metadata: { error_code: "schema_validation_failed" } });
+      flushTrace({ statusCode: 400, outcome: "error", errorCode: "schema_validation_failed" });
       return c.json(
         createOpenAiError(
           firstIssue?.message ?? "Invalid chat completion request payload.",
@@ -862,7 +963,12 @@ export function createApp(options: CreateAppOptions = {}) {
       );
     }
 
+    trace.requestedModel = parsed.data.model;
+    trace.isStream = parsed.data.stream;
+
     if (parsed.data.stream && parsed.data.response_format?.type === "json_schema") {
+      trace.record({ type: "request_validation_failed", metadata: { error_code: "unsupported_streaming_response_format" } });
+      flushTrace({ statusCode: 400, outcome: "error", errorCode: "unsupported_streaming_response_format" });
       return c.json(
         createOpenAiError(
           "Streaming is not supported with response_format type json_schema because output must be validated before returning.",
@@ -881,6 +987,8 @@ export function createApp(options: CreateAppOptions = {}) {
       piiResult = redactRequestPii(parsed.data);
     } catch (err) {
       if (err instanceof UnsafeGuardrailPayloadError) {
+        trace.record({ type: "guardrail_blocked", metadata: { error_code: err.code } });
+        flushTrace({ statusCode: 400, outcome: "blocked", errorCode: err.code });
         return c.json(
           createOpenAiError(err.message, "invalid_request_error", err.code),
           400
@@ -897,6 +1005,8 @@ export function createApp(options: CreateAppOptions = {}) {
       blocked = hasBlockedTopic(sanitizedRequest, authResult.policy.blockedTopics);
     } catch (err) {
       if (err instanceof UnsafeGuardrailPayloadError) {
+        trace.record({ type: "guardrail_blocked", metadata: { error_code: err.code } });
+        flushTrace({ statusCode: 400, outcome: "blocked", errorCode: err.code });
         return c.json(
           createOpenAiError(err.message, "invalid_request_error", err.code),
           400
@@ -905,6 +1015,8 @@ export function createApp(options: CreateAppOptions = {}) {
       throw err;
     }
     if (blocked) {
+      trace.record({ type: "guardrail_blocked", metadata: { error_code: "blocked_topic" } });
+      flushTrace({ statusCode: 403, outcome: "blocked", errorCode: "blocked_topic" });
       return c.json(
         createOpenAiError(
           "Request blocked by team content policy.",
@@ -922,6 +1034,8 @@ export function createApp(options: CreateAppOptions = {}) {
         sanitizedRequest.response_format.json_schema.schema
       );
       if (!schemaResult.ok) {
+        trace.record({ type: "request_validation_failed", metadata: { error_code: "invalid_json_schema" } });
+        flushTrace({ statusCode: 400, outcome: "error", errorCode: "invalid_json_schema" });
         return c.json(
           createOpenAiError(
             schemaResult.error,
@@ -941,6 +1055,7 @@ export function createApp(options: CreateAppOptions = {}) {
     } else {
       const parsedProfiles = parseCostProfilesJson(env.PROVIDER_COST_PROFILES_JSON);
       if ("error" in parsedProfiles) {
+        flushTrace({ statusCode: 503, outcome: "error", errorCode: "pricing_config_invalid" });
         return c.json(
           createOpenAiError(parsedProfiles.error, "provider_error", "pricing_config_invalid"),
           503
@@ -955,6 +1070,7 @@ export function createApp(options: CreateAppOptions = {}) {
     } else {
       const parsedRate = parseUsdToInrRate(env.USD_TO_INR_RATE);
       if ("error" in parsedRate) {
+        flushTrace({ statusCode: 503, outcome: "error", errorCode: "pricing_config_invalid" });
         return c.json(
           createOpenAiError(parsedRate.error, "provider_error", "pricing_config_invalid"),
           503
@@ -982,6 +1098,7 @@ export function createApp(options: CreateAppOptions = {}) {
     });
 
     if (!plan) {
+      flushTrace({ statusCode: 400, outcome: "error", errorCode: "unsupported_model" });
       return c.json(
         createOpenAiError(
           `Invalid model identifier "${parsed.data.model}".`,
@@ -993,6 +1110,18 @@ export function createApp(options: CreateAppOptions = {}) {
       );
     }
 
+    trace.routingMode = plan.mode;
+    trace.routingPolicy = plan.routingPolicy ?? null;
+    trace.record({
+      type: "provider_selected",
+      provider: plan.candidates[0]?.provider ?? null,
+      model: plan.candidates[0]?.model ?? null,
+      metadata: {
+        routing_mode: plan.mode,
+        ...(plan.routingPolicy ? { routing_policy: plan.routingPolicy } : {})
+      }
+    });
+
     const candidateProfiles = plan.candidates.map((cand) => ({
       candidate: cand,
       profile: findCostProfile(costProfiles, cand.provider, cand.model)
@@ -1003,6 +1132,7 @@ export function createApp(options: CreateAppOptions = {}) {
     const pricingReady = allCandidatesPriced && usdToInrRate !== undefined;
 
     if (enforceInrRequested && !pricingReady) {
+      flushTrace({ statusCode: 503, outcome: "error", errorCode: "pricing_not_configured" });
       return c.json(
         createOpenAiError(
           "Pricing configuration (PROVIDER_COST_PROFILES_JSON and USD_TO_INR_RATE) is required for INR budget enforcement.",
@@ -1015,6 +1145,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
     const parsedCacheConfig = parseSemanticCacheConfig(env);
     if ("error" in parsedCacheConfig) {
+      flushTrace({ statusCode: 503, outcome: "error", errorCode: "invalid_cache_config" });
       return c.json(
         createOpenAiError(
           parsedCacheConfig.error,
@@ -1035,6 +1166,7 @@ export function createApp(options: CreateAppOptions = {}) {
         nowMs
       );
     } catch {
+      flushTrace({ statusCode: 500, outcome: "error", errorCode: "rate_limit_backend_error" });
       return c.json(
         createOpenAiError(
           "Rate limit service failed.",
@@ -1056,6 +1188,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
     if (!rpm.allowed) {
       c.header("retry-after", String(rpm.retryAfterSeconds));
+      flushTrace({ statusCode: 429, outcome: "rate_limited", errorCode: "rate_limit_exceeded" });
       return c.json(
         createOpenAiError(
           `Rate limit of ${rpm.limit} requests per minute exceeded for this API key.`,
@@ -1069,6 +1202,7 @@ export function createApp(options: CreateAppOptions = {}) {
     const registry = getRegistry(env);
     const cacheRepo = getSemanticCacheRepository(env);
     let cacheStatus: "HIT" | "MISS" | "BYPASS" = "BYPASS";
+    let cacheEmbeddingFailed = false;
     let cacheKeys: { contextFingerprint: string; queryHash: string } | null = null;
     let queryEmbedding: readonly number[] | null = null;
 
@@ -1093,6 +1227,7 @@ export function createApp(options: CreateAppOptions = {}) {
           const cfAdapter = registry.get("cloudflare-workers-ai");
           let embedding: readonly number[] | null = null;
           if (!cfAdapter || !isEmbeddingProviderAdapter(cfAdapter)) {
+            cacheEmbeddingFailed = true;
             await cacheRepo
               .recordStat(authResult.teamId, "embedding_errors")
               .catch(() => {});
@@ -1117,11 +1252,13 @@ export function createApp(options: CreateAppOptions = {}) {
               ) {
                 embedding = candidateVec;
               } else {
+                cacheEmbeddingFailed = true;
                 await cacheRepo
                   .recordStat(authResult.teamId, "embedding_errors")
                   .catch(() => {});
               }
             } catch {
+              cacheEmbeddingFailed = true;
               await cacheRepo
                 .recordStat(authResult.teamId, "embedding_errors")
                 .catch(() => {});
@@ -1155,6 +1292,21 @@ export function createApp(options: CreateAppOptions = {}) {
                 if (plan.routingPolicy) {
                   c.header("x-tomato-routing-policy", plan.routingPolicy);
                 }
+                trace.cacheStatus = "HIT";
+                trace.provider = lookupResult.provider;
+                trace.resolvedModel = lookupResult.model;
+                trace.record({
+                  type: "cache_lookup",
+                  provider: lookupResult.provider,
+                  model: lookupResult.model,
+                  metadata: { cache_status: "HIT" }
+                });
+                flushTrace({
+                  statusCode: 200,
+                  outcome: "success",
+                  usageAvailable: false,
+                  accountingOutcome: "cache_hit"
+                });
                 // Fresh completion ID and timestamp; omit usage so historical counts are never fabricated.
                 return c.json(
                   {
@@ -1175,6 +1327,7 @@ export function createApp(options: CreateAppOptions = {}) {
             } catch {
               // Fail open: cache backend error must not block normal gateway execution.
               cacheStatus = "BYPASS";
+              cacheEmbeddingFailed = true;
               cacheKeys = null;
               queryEmbedding = null;
             }
@@ -1182,6 +1335,15 @@ export function createApp(options: CreateAppOptions = {}) {
         }
       }
     }
+
+    trace.cacheStatus = cacheStatus;
+    trace.record({
+      type: "cache_lookup",
+      metadata: {
+        cache_status: cacheStatus,
+        ...(cacheEmbeddingFailed ? { embedding_failed: true } : {})
+      }
+    });
 
     const computeWorstCaseCost = (tokens: { inputTokens: number; outputTokens: number }) => {
       let costInr = "0.000000";
@@ -1254,6 +1416,7 @@ export function createApp(options: CreateAppOptions = {}) {
         nowMs
       });
     } catch {
+      flushTrace({ statusCode: 500, outcome: "error", errorCode: "budget_backend_error" });
       return c.json(
         createOpenAiError(
           "Budget reservation service failed.",
@@ -1269,8 +1432,14 @@ export function createApp(options: CreateAppOptions = {}) {
         reservation.reason === "team_token_budget_exceeded"
           ? `Team monthly token budget (${reservation.limit}) exceeded for period ${reservation.periodStart}.`
           : `Team monthly INR spend budget (${reservation.limit}) exceeded for period ${reservation.periodStart}.`;
+      flushTrace({ statusCode: 429, outcome: "budget_exceeded", errorCode: reservation.reason });
       return c.json(createOpenAiError(msg, "rate_limit_error", reservation.reason), 429);
     }
+
+    trace.record({
+      type: "budget_reserved",
+      metadata: { reserve_tokens: reserveTokens, stream: sanitizedRequest.stream }
+    });
 
     const ledgerId = reservation.ledgerId;
     const retryPolicy: Partial<RetryPolicyConfig> = {
@@ -1307,51 +1476,100 @@ export function createApp(options: CreateAppOptions = {}) {
         report.model ??
         plan.candidates.find((cand) => cand.provider === report.provider)?.model;
 
-      if (report.outcome === "completed") {
-        if (report.usage && actualModel) {
-          const cost = computeActualSettlementCost(
-            report.provider,
-            actualModel,
-            report.usage.prompt_tokens,
-            report.usage.completion_tokens
-          );
+      trace.provider = report.provider;
+      if (actualModel) trace.resolvedModel = actualModel;
+
+      let accountingOutcome: string = "failed";
+      try {
+        if (report.outcome === "completed") {
+          if (report.usage && actualModel) {
+            accountingOutcome = "completed";
+            const cost = computeActualSettlementCost(
+              report.provider,
+              actualModel,
+              report.usage.prompt_tokens,
+              report.usage.completion_tokens
+            );
+            await repo.settleUsage({
+              teamId: authResult.teamId,
+              ledgerId,
+              outcome: "completed",
+              provider: report.provider,
+              model: actualModel,
+              inputTokens: report.usage.prompt_tokens,
+              outputTokens: report.usage.completion_tokens,
+              totalTokens: report.usage.total_tokens,
+              estimatedCostInr: cost?.costInr,
+              pricingSource: cost?.pricingSource,
+              pricingEffectiveDate: cost?.pricingEffectiveDate,
+              exchangeRateUsdToInr: cost?.exchangeRateUsdToInr,
+              providerMetering: report.metering
+            });
+          } else {
+            accountingOutcome = "completed_usage_unavailable";
+            await repo.settleUsage({
+              teamId: authResult.teamId,
+              ledgerId,
+              outcome: "completed_usage_unavailable",
+              provider: report.provider,
+              model: actualModel,
+              providerMetering: report.metering
+            });
+          }
+        } else {
+          accountingOutcome = report.outcome === "cancelled" ? "cancelled" : "failed";
           await repo.settleUsage({
             teamId: authResult.teamId,
             ledgerId,
-            outcome: "completed",
+            outcome: report.outcome === "cancelled" ? "cancelled" : "failed",
             provider: report.provider,
             model: actualModel,
-            inputTokens: report.usage.prompt_tokens,
-            outputTokens: report.usage.completion_tokens,
-            totalTokens: report.usage.total_tokens,
-            estimatedCostInr: cost?.costInr,
-            pricingSource: cost?.pricingSource,
-            pricingEffectiveDate: cost?.pricingEffectiveDate,
-            exchangeRateUsdToInr: cost?.exchangeRateUsdToInr,
-            providerMetering: report.metering
+            providerMetering: report.metering,
+            errorCode: report.errorCode
           });
-          return;
         }
-        await repo.settleUsage({
-          teamId: authResult.teamId,
-          ledgerId,
-          outcome: "completed_usage_unavailable",
+      } catch (err) {
+        accountingOutcome = "settlement_error";
+        throw err;
+      } finally {
+        trace.record({
+          type:
+            report.outcome === "completed"
+              ? "stream_completed"
+              : report.outcome === "cancelled"
+                ? "stream_cancelled"
+                : "provider_failed",
           provider: report.provider,
-          model: actualModel,
-          providerMetering: report.metering
+          model: actualModel ?? null,
+          metadata: {
+            outcome: report.outcome,
+            ...(report.errorCode ? { error_code: report.errorCode } : {})
+          }
         });
-        return;
+        trace.record({
+          type: "usage_settled",
+          provider: report.provider,
+          model: actualModel ?? null,
+          metadata: { accounting_outcome: accountingOutcome }
+        });
+        const hasUsage = report.outcome === "completed" && Boolean(report.usage);
+        flushTrace({
+          statusCode: report.outcome === "completed" ? 200 : report.outcome === "cancelled" ? 499 : 502,
+          outcome:
+            report.outcome === "completed"
+              ? "success"
+              : report.outcome === "cancelled"
+                ? "cancelled"
+                : "error",
+          errorCode: report.errorCode ?? null,
+          accountingOutcome,
+          usageAvailable: hasUsage,
+          inputTokens: hasUsage ? report.usage!.prompt_tokens : null,
+          outputTokens: hasUsage ? report.usage!.completion_tokens : null,
+          totalTokens: hasUsage ? report.usage!.total_tokens : null,
+          providerMetering: report.metering ?? null
+        });
       }
-
-      await repo.settleUsage({
-        teamId: authResult.teamId,
-        ledgerId,
-        outcome: report.outcome === "cancelled" ? "cancelled" : "failed",
-        provider: report.provider,
-        model: actualModel,
-        providerMetering: report.metering,
-        errorCode: report.errorCode
-      });
     };
 
     const requestContext = {
@@ -1366,6 +1584,7 @@ export function createApp(options: CreateAppOptions = {}) {
       registry,
       request: sanitizedRequest,
       context: requestContext,
+      onTraceEvent: trace.providerTraceHandler,
       chaosFailProvider: chaosDirective.active
         ? chaosDirective.failProvider
         : undefined,
@@ -1378,8 +1597,22 @@ export function createApp(options: CreateAppOptions = {}) {
 
     try {
       if (sanitizedRequest.stream) {
+        trace.record({ type: "stream_started" });
         const { result, diagnostics } =
           await executeStreamWithResilience(commonExecOptions);
+
+        trace.provider = diagnostics.provider;
+        trace.resolvedModel = diagnostics.model;
+        trace.timeToFirstDataMs = Math.max(
+          0,
+          Math.round((clock() - nowMs) * 1000) / 1000
+        );
+        trace.record({
+          type: "stream_first_data",
+          provider: diagnostics.provider,
+          model: diagnostics.model,
+          durationMs: trace.timeToFirstDataMs
+        });
 
         const headers: Record<string, string> = {
           "content-type": "text/event-stream; charset=utf-8",
@@ -1466,11 +1699,27 @@ export function createApp(options: CreateAppOptions = {}) {
         );
 
         if (gen1Validation.valid) {
+          trace.provider = diagnostics.provider;
+          trace.resolvedModel = actualModel;
+          trace.record({ type: "schema_validated", provider: diagnostics.provider, model: actualModel, metadata: { valid: true, attempt: 1 } });
+          let gen1Acct = result.data.usage ? "completed" : "completed_usage_unavailable";
           try {
             await repo.settleUsage(gen1Settlement);
           } catch {
+            gen1Acct = "settlement_error";
             // Preserve valid completed response even if settlement encounters a transient error.
           }
+          trace.record({ type: "usage_settled", provider: diagnostics.provider, model: actualModel, metadata: { accounting_outcome: gen1Acct } });
+          flushTrace({
+            statusCode: 200,
+            outcome: "success",
+            accountingOutcome: gen1Acct,
+            usageAvailable: Boolean(result.data.usage),
+            inputTokens: result.data.usage?.prompt_tokens ?? null,
+            outputTokens: result.data.usage?.completion_tokens ?? null,
+            totalTokens: result.data.usage?.total_tokens ?? null,
+            providerMetering: result.meta.metering ?? null
+          });
           c.header("x-tomato-cache", "BYPASS");
           c.header("x-tomato-schema-validated", "true");
           c.header("x-tomato-repair-attempts", "0");
@@ -1504,6 +1753,7 @@ export function createApp(options: CreateAppOptions = {}) {
           });
         } catch {
           await repo.settleUsage(gen1Settlement).catch(() => {});
+          flushTrace({ statusCode: 500, outcome: "error", errorCode: "budget_backend_error", accountingOutcome: "settlement_error" });
           return c.json(
             createOpenAiError(
               "Budget reservation service failed during schema repair.",
@@ -1519,6 +1769,7 @@ export function createApp(options: CreateAppOptions = {}) {
           c.header("x-tomato-schema-validated", "false");
           c.header("x-tomato-repair-attempts", "0");
           if (repairReservation.reason === "ledger_not_reserved") {
+            flushTrace({ statusCode: 500, outcome: "error", errorCode: "budget_backend_error" });
             return c.json(
               createOpenAiError(
                 "Unable to initiate schema repair reservation.",
@@ -1532,9 +1783,12 @@ export function createApp(options: CreateAppOptions = {}) {
             repairReservation.reason === "team_token_budget_exceeded"
               ? `Team monthly token budget (${repairReservation.limit}) exceeded for period ${repairReservation.periodStart} before schema repair.`
               : `Team monthly INR spend budget (${repairReservation.limit}) exceeded for period ${repairReservation.periodStart} before schema repair.`;
+          flushTrace({ statusCode: 429, outcome: "budget_exceeded", errorCode: repairReservation.reason });
           return c.json(createOpenAiError(msg, "rate_limit_error", repairReservation.reason), 429);
         }
 
+        trace.record({ type: "schema_validated", provider: diagnostics.provider, model: actualModel, metadata: { valid: false, attempt: 1 } });
+        trace.record({ type: "schema_repair_attempt", metadata: { attempt: 2 } });
         const repairLedgerId = repairReservation.repairLedgerId;
         const repairRequest = buildSchemaRepairRequest(
           sanitizedRequest,
@@ -1572,6 +1826,13 @@ export function createApp(options: CreateAppOptions = {}) {
           c.header("x-tomato-schema-validated", "false");
           c.header("x-tomato-repair-attempts", "1");
           if (repairErr instanceof ProviderAdapterError) {
+            trace.provider = repairErr.provider;
+            flushTrace({
+              statusCode: asHttpStatus(repairErr.statusCode),
+              outcome: repairOutcome === "cancelled" ? "cancelled" : "error",
+              errorCode: repairErr.code,
+              accountingOutcome: repairOutcome
+            });
             if (repairErr.retryAfterSeconds !== undefined) {
               c.header("retry-after", String(repairErr.retryAfterSeconds));
             }
@@ -1585,6 +1846,12 @@ export function createApp(options: CreateAppOptions = {}) {
               asHttpStatus(repairErr.statusCode)
             );
           }
+          flushTrace({
+            statusCode: 500,
+            outcome: "error",
+            errorCode: "internal_error",
+            accountingOutcome: repairOutcome
+          });
           return c.json(
             createOpenAiError(
               "An unexpected internal error occurred during schema repair.",
@@ -1629,8 +1896,22 @@ export function createApp(options: CreateAppOptions = {}) {
           repairOut.result.data,
           repairOut.result.meta.reasoningOnly
         );
+        trace.provider = repairOut.diagnostics.provider;
+        trace.resolvedModel = repairOut.result.data.model || repairOut.diagnostics.model;
         if (!gen2Validation.valid) {
           c.header("x-tomato-schema-validated", "false");
+          trace.record({ type: "schema_validated", provider: trace.provider, model: trace.resolvedModel, metadata: { valid: false, attempt: 2 } });
+          flushTrace({
+            statusCode: 502,
+            outcome: "error",
+            errorCode: "response_schema_validation_failed",
+            accountingOutcome: "completed_after_repair_invalid",
+            usageAvailable: Boolean(result.data.usage && repairOut.result.data.usage),
+            inputTokens: result.data.usage && repairOut.result.data.usage ? result.data.usage.prompt_tokens + repairOut.result.data.usage.prompt_tokens : null,
+            outputTokens: result.data.usage && repairOut.result.data.usage ? result.data.usage.completion_tokens + repairOut.result.data.usage.completion_tokens : null,
+            totalTokens: result.data.usage && repairOut.result.data.usage ? result.data.usage.total_tokens + repairOut.result.data.usage.total_tokens : null,
+            providerMetering: repairOut.result.meta.metering ?? null
+          });
           return c.json(
             createOpenAiError(
               "Assistant output failed JSON Schema validation after one repair attempt.",
@@ -1655,6 +1936,18 @@ export function createApp(options: CreateAppOptions = {}) {
                   result.data.usage.total_tokens + repairOut.result.data.usage.total_tokens
               }
             : undefined;
+        trace.record({ type: "schema_validated", provider: trace.provider, model: trace.resolvedModel, metadata: { valid: true, attempt: 2 } });
+        trace.record({ type: "usage_settled", provider: trace.provider, model: trace.resolvedModel, metadata: { accounting_outcome: combinedUsage ? "completed" : "completed_usage_unavailable" } });
+        flushTrace({
+          statusCode: 200,
+          outcome: "success",
+          accountingOutcome: combinedUsage ? "completed" : "completed_usage_unavailable",
+          usageAvailable: Boolean(combinedUsage),
+          inputTokens: combinedUsage?.prompt_tokens ?? null,
+          outputTokens: combinedUsage?.completion_tokens ?? null,
+          totalTokens: combinedUsage?.total_tokens ?? null,
+          providerMetering: repairOut.result.meta.metering ?? null
+        });
         const responsePayload = combinedUsage
           ? { ...repairOut.result.data, usage: combinedUsage }
           : (() => {
@@ -1664,13 +1957,33 @@ export function createApp(options: CreateAppOptions = {}) {
         return c.json(responsePayload, 200);
       }
 
+      let mainAcct = result.data.usage ? "completed" : "completed_usage_unavailable";
       try {
         await repo.settleUsage(
           buildCompletedSettlement(ledgerId, result.data, diagnostics, result.meta)
         );
       } catch {
+        mainAcct = "settlement_error";
         // Never convert a completed upstream response into a 500 on settlement error.
       }
+      trace.provider = diagnostics.provider;
+      trace.resolvedModel = actualModel;
+      trace.record({
+        type: "usage_settled",
+        provider: diagnostics.provider,
+        model: actualModel,
+        metadata: { accounting_outcome: mainAcct }
+      });
+      flushTrace({
+        statusCode: 200,
+        outcome: "success",
+        accountingOutcome: mainAcct,
+        usageAvailable: Boolean(result.data.usage),
+        inputTokens: result.data.usage?.prompt_tokens ?? null,
+        outputTokens: result.data.usage?.completion_tokens ?? null,
+        totalTokens: result.data.usage?.total_tokens ?? null,
+        providerMetering: result.meta.metering ?? null
+      });
 
       if (
         cacheStatus === "MISS" &&
@@ -1732,6 +2045,13 @@ export function createApp(options: CreateAppOptions = {}) {
         });
 
       if (err instanceof ProviderAdapterError) {
+        trace.provider = err.provider;
+        flushTrace({
+          statusCode: asHttpStatus(err.statusCode),
+          outcome: settleOutcome === "cancelled" ? "cancelled" : "error",
+          errorCode: err.code,
+          accountingOutcome: settleOutcome
+        });
         if (err.retryAfterSeconds !== undefined) {
           c.header("retry-after", String(err.retryAfterSeconds));
         }
@@ -1746,6 +2066,12 @@ export function createApp(options: CreateAppOptions = {}) {
           asHttpStatus(err.statusCode)
         );
       }
+      flushTrace({
+        statusCode: 500,
+        outcome: "error",
+        errorCode: "internal_error",
+        accountingOutcome: settleOutcome
+      });
       return c.json(
         createOpenAiError(
           "An unexpected internal error occurred.",

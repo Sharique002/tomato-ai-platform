@@ -29,6 +29,7 @@ export interface GatewayBindings {
   SEMANTIC_CACHE_SIMILARITY_THRESHOLD?: string;
   SEMANTIC_CACHE_TTL_SECONDS?: string;
   ENABLE_LIVE_EVAL_RUNS?: string;
+  TOMATO_ADMIN_API_KEY?: string;
   AI?: WorkersAiBinding;
 }
 

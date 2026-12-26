@@ -10,7 +10,8 @@ const migrationFiles = [
   "0002_budgets_usage_and_rate_limits.sql",
   "0003_estimated_usage_accounting.sql",
   "0004_semantic_cache.sql",
-  "0005_prompt_registry_evaluations.sql"
+  "0005_prompt_registry_evaluations.sql",
+  "0006_observability_tracing.sql"
 ];
 
 const connectionString =

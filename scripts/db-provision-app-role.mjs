@@ -107,7 +107,26 @@ try {
     );
   }
 
-  const verifyRes = await client.query(
+  // M7 append-only observability tables + narrowly scoped read-only admin aggregate functions
+  for (const tbl of ["request_traces", "trace_events"]) {
+    const reg = await client.query("SELECT to_regclass($1) AS r", [`public.${tbl}`]);
+    if (reg.rows[0]?.r) {
+      await client.query(`REVOKE ALL ON TABLE ${tbl} FROM ${ident}`);
+      await client.query(`GRANT SELECT, INSERT ON TABLE ${tbl} TO ${ident}`);
+    }
+  }
+  const fnCheck = await client.query(
+    "SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND p.proname = 'app_admin_observability_overview'"
+  );
+  if (fnCheck.rowCount && fnCheck.rowCount > 0) {
+    await client.query(`GRANT EXECUTE ON FUNCTION app_admin_observability_overview(TIMESTAMPTZ, TIMESTAMPTZ, TEXT, TEXT) TO ${ident}`);
+    await client.query(`GRANT EXECUTE ON FUNCTION app_admin_observability_teams(TIMESTAMPTZ, TIMESTAMPTZ, DATE) TO ${ident}`);
+    await client.query(`GRANT EXECUTE ON FUNCTION app_admin_observability_providers(TIMESTAMPTZ, TIMESTAMPTZ) TO ${ident}`);
+    await client.query(`GRANT EXECUTE ON FUNCTION app_admin_observability_models(TIMESTAMPTZ, TIMESTAMPTZ) TO ${ident}`);
+    await client.query(`GRANT EXECUTE ON FUNCTION app_admin_list_traces(TIMESTAMPTZ, TIMESTAMPTZ, TEXT, TEXT, TEXT, INTEGER, TEXT, UUID, TIMESTAMPTZ, UUID, INTEGER) TO ${ident}`);
+  }
+
+    const verifyRes = await client.query(
     "SELECT rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolbypassrls FROM pg_roles WHERE rolname = $1",
     [appRole]
   );

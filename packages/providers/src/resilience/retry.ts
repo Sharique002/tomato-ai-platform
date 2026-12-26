@@ -126,8 +126,26 @@ export interface ResilientExecutionDiagnostics {
   readonly attempts: ExecutionAttemptSummary[];
 }
 
+export interface ProviderTraceEvent {
+  readonly type:
+    | "provider_attempt"
+    | "provider_retry"
+    | "provider_fallback"
+    | "provider_circuit_skipped"
+    | "provider_chaos_injected"
+    | "provider_completed"
+    | "provider_failed";
+  readonly provider: ProviderId;
+  readonly model: string;
+  readonly durationMs?: number;
+  readonly attempt?: number;
+  readonly statusCode?: number;
+  readonly errorCode?: string;
+}
+
 export interface ExecuteWithResilienceOptions {
   readonly candidates: readonly ProviderModelCandidate[];
+  readonly onTraceEvent?: (event: ProviderTraceEvent) => void;
   readonly registry: ProviderRegistry;
   readonly request: ChatCompletionRequest;
   readonly context: ProviderRequestContext;
@@ -176,8 +194,17 @@ async function runResilientExecution(
     circuitBreaker,
     latencyTracker,
     sleep = defaultSleep,
-    random = Math.random
+    random = Math.random,
+    onTraceEvent
   } = options;
+
+  const emit = (event: ProviderTraceEvent): void => {
+    try {
+      onTraceEvent?.(event);
+    } catch {
+      // Observability hooks must never affect routing or retries.
+    }
+  };
 
   const policy: RetryPolicyConfig = {
     ...DEFAULT_RETRY_POLICY,
@@ -204,6 +231,7 @@ async function runResilientExecution(
     const candidate = candidates[idx]!;
     if (idx > 0) {
       fallbackCount += 1;
+      emit({ type: "provider_fallback", provider: candidate.provider, model: candidate.model });
     }
 
     // Exact chaos failure injection: never calls provider, never updates breaker or latency.
@@ -216,6 +244,13 @@ async function runResilientExecution(
         outcome: "chaos_injected",
         code: chaosError.code,
         statusCode: chaosError.statusCode
+      });
+      emit({
+        type: "provider_chaos_injected",
+        provider: candidate.provider,
+        model: candidate.model,
+        statusCode: chaosError.statusCode,
+        errorCode: chaosError.code
       });
       continue;
     }
@@ -257,6 +292,13 @@ async function runResilientExecution(
         code: openErr.code,
         statusCode: openErr.statusCode
       });
+      emit({
+        type: "provider_circuit_skipped",
+        provider: candidate.provider,
+        model: candidate.model,
+        statusCode: openErr.statusCode,
+        errorCode: openErr.code
+      });
       continue;
     }
 
@@ -284,6 +326,12 @@ async function runResilientExecution(
           stream: mode === "stream"
         };
 
+        emit({
+          type: "provider_attempt",
+          provider: candidate.provider,
+          model: candidate.model,
+          attempt
+        });
         const result =
           mode === "stream"
             ? await adapter.chatCompletionStream(providerRequest, context)
@@ -297,6 +345,13 @@ async function runResilientExecution(
           provider: candidate.provider,
           model: candidate.model,
           outcome: "success"
+        });
+        emit({
+          type: "provider_completed",
+          provider: candidate.provider,
+          model: candidate.model,
+          durationMs: result.meta.latencyMs,
+          attempt
         });
 
         return {
@@ -330,6 +385,14 @@ async function runResilientExecution(
           code: adapterErr.code,
           statusCode: adapterErr.statusCode
         });
+        emit({
+          type: "provider_failed",
+          provider: candidate.provider,
+          model: candidate.model,
+          attempt,
+          statusCode: adapterErr.statusCode,
+          errorCode: adapterErr.code
+        });
 
         const shouldRetry =
           isRetryableProviderError(adapterErr) && attempt < policy.maxAttempts;
@@ -346,6 +409,15 @@ async function runResilientExecution(
         // Wait bounded backoff before retrying the same candidate.
         retryCount += 1;
         const delayMs = computeBackoffDelayMs(attempt, adapterErr, policy, random);
+        emit({
+          type: "provider_retry",
+          provider: candidate.provider,
+          model: candidate.model,
+          attempt: attempt + 1,
+          statusCode: adapterErr.statusCode,
+          errorCode: adapterErr.code,
+          durationMs: delayMs
+        });
         try {
           await sleep(delayMs, context.signal);
         } catch {

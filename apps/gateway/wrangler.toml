@@ -35,3 +35,4 @@ ENABLE_LIVE_EVAL_RUNS = "false"
 # - CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE
 # - PROVIDER_COST_PROFILES_JSON (optional JSON array matching ProviderCostProfileSchema)
 # - USD_TO_INR_RATE (optional positive decimal conversion rate)
+# - TOMATO_ADMIN_API_KEY (optional secret enabling /api/admin/observability/* and /api/admin/traces; never use a team tmt_ key)
