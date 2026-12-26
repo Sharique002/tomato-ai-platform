@@ -21,7 +21,8 @@ import {
   hashApiKey,
   isValidApiKeyFormat,
   type SemanticCacheRepository,
-  type TeamRepository
+  type TeamRepository,
+  type UsageSettlementInput
 } from "@tomato-ai/db";
 import {
   CHAOS_HEADER_NAME,
@@ -66,6 +67,16 @@ import {
   isCacheableCompletionResponse,
   parseSemanticCacheConfig
 } from "./cache";
+import { hasBlockedTopic } from "./guardrails/blocked-topics";
+import {
+  addInr6,
+  buildSchemaRepairRequest,
+  compileResponseJsonSchema,
+  estimateRepairRequestTokens,
+  validateStructuredOutput,
+  type CompiledResponseJsonSchema
+} from "./guardrails/json-schema";
+import { redactRequestPii } from "./guardrails/pii";
 import { buildCandidatePlan } from "./routing";
 
 export const DEFAULT_SERVICE_VERSION = "0.1.0";
@@ -92,11 +103,11 @@ export const IMPLEMENTED_CAPABILITIES = [
   "per-key-rpm-rate-limiting",
   "team-token-budget-reservations",
   "inr-budget-accounting",
-  "semantic-cache-pgvector"
+  "semantic-cache-pgvector",
+  "pii-redaction-and-guardrails"
 ] as const;
 
 export const NOT_IMPLEMENTED_CAPABILITIES = [
-  "pii-redaction-and-guardrails",
   "prompt-registry-and-evaluations",
   "tracing-dashboard-and-spend",
   "refund-resolution-agent",
@@ -341,7 +352,7 @@ export function createApp(options: CreateAppOptions = {}) {
     return c.json({
       service: "tomato-ai-gateway",
       version,
-      status: "phase_05_semantic_cache",
+      status: "phase_06_guardrails",
       databaseConfigured: Boolean(
         options.teamRepository || resolveDatabaseConnectionString(env)
       ),
@@ -359,7 +370,7 @@ export function createApp(options: CreateAppOptions = {}) {
       endpoints: {
         health: "GET /health (public)",
         chatCompletions:
-          "POST /v1/chat/completions (auth, M2 routing/resilience, M3 RPM/token/INR enforcement, M4 semantic cache)",
+          "POST /v1/chat/completions (auth, M5 guardrails, M2 routing/resilience, M3 RPM/token/INR enforcement, M4 semantic cache)",
         cacheStats: "GET /api/cache/stats (auth, team-scoped)",
         models: "GET /v1/models (501 not implemented)",
         embeddings: "POST /v1/embeddings (501 not implemented)",
@@ -596,6 +607,54 @@ export function createApp(options: CreateAppOptions = {}) {
       );
     }
 
+    if (parsed.data.stream && parsed.data.response_format?.type === "json_schema") {
+      return c.json(
+        createOpenAiError(
+          "Streaming is not supported with response_format type json_schema because output must be validated before returning.",
+          "invalid_request_error",
+          "unsupported_streaming_response_format",
+          "response_format"
+        ),
+        400
+      );
+    }
+
+    let compiledSchema: CompiledResponseJsonSchema | null = null;
+    if (parsed.data.response_format?.type === "json_schema") {
+      const schemaResult = compileResponseJsonSchema(
+        parsed.data.response_format.json_schema.name,
+        parsed.data.response_format.json_schema.schema
+      );
+      if (!schemaResult.ok) {
+        return c.json(
+          createOpenAiError(
+            schemaResult.error,
+            "invalid_request_error",
+            "invalid_json_schema",
+            "response_format.json_schema.schema"
+          ),
+          400
+        );
+      }
+      compiledSchema = schemaResult.compiled;
+    }
+
+    // M5: Redact PII deterministically before blocked-topic checks, embeddings, caching, or provider calls.
+    const piiResult = redactRequestPii(parsed.data);
+    const sanitizedRequest = piiResult.sanitizedRequest;
+
+    // M5: Enforce authenticated team's blocked_topics before RPM, cache, M3 reservation, or inference.
+    if (hasBlockedTopic(sanitizedRequest, authResult.policy.blockedTopics)) {
+      return c.json(
+        createOpenAiError(
+          "Request blocked by team content policy.",
+          "permission_error",
+          "blocked_topic"
+        ),
+        403
+      );
+    }
+
     let costProfiles: readonly ProviderCostProfile[];
     if (options.routingConfig?.costProfiles !== undefined) {
       costProfiles = options.routingConfig.costProfiles;
@@ -628,7 +687,7 @@ export function createApp(options: CreateAppOptions = {}) {
       options.enforceInrBudget ?? env.ENFORCE_INR_BUDGET === "true";
 
     const plan = buildCandidatePlan({
-      request: parsed.data,
+      request: sanitizedRequest,
       teamPolicy: authResult.policy,
       options: {
         groqDefaultModel: env.GROQ_MODEL || GROQ_DEFAULT_MODEL,
@@ -734,13 +793,17 @@ export function createApp(options: CreateAppOptions = {}) {
     let queryEmbedding: readonly number[] | null = null;
 
     if (cacheConfig.enabled && cacheRepo) {
-      if (chaosDirective.active) {
+      if (
+        chaosDirective.active ||
+        piiResult.piiDetected ||
+        sanitizedRequest.response_format !== undefined
+      ) {
         cacheStatus = "BYPASS";
         await cacheRepo.recordStat(authResult.teamId, "bypasses").catch(() => {
           // Best-effort cache stats must not break normal routing.
         });
       } else {
-        const eligibility = evaluateCacheEligibility(parsed.data);
+        const eligibility = evaluateCacheEligibility(sanitizedRequest);
         if (!eligibility.eligible) {
           cacheStatus = "BYPASS";
           await cacheRepo.recordStat(authResult.teamId, "bypasses").catch(() => {
@@ -788,7 +851,7 @@ export function createApp(options: CreateAppOptions = {}) {
           if (embedding) {
             try {
               const computedKeys = await buildCacheKeys({
-                request: parsed.data,
+                request: sanitizedRequest,
                 plan,
                 systemPrompt: eligibility.systemPrompt,
                 userPrompt: eligibility.userPrompt
@@ -840,32 +903,60 @@ export function createApp(options: CreateAppOptions = {}) {
       }
     }
 
-    const estimatedTokens = estimateRequestTokens(parsed.data);
-    const reserveTokens = estimatedTokens.inputTokens + estimatedTokens.outputTokens;
-    let reserveCostInr = "0.000000";
-    let reservationPricingSource: string | undefined;
-    let reservationPricingDate: string | undefined;
-    let reservationExchangeRate: string | undefined;
-
-    if (pricingReady && usdToInrRate !== undefined) {
-      let maxCostNum = -1;
-      for (const item of candidateProfiles) {
-        const est = calculateEstimatedCostInr({
-          inputTokens: estimatedTokens.inputTokens,
-          outputTokens: estimatedTokens.outputTokens,
-          profile: item.profile!,
-          usdToInrRate
-        });
-        const numeric = Number(est.costInr);
-        if (numeric > maxCostNum) {
-          maxCostNum = numeric;
-          reserveCostInr = est.costInr;
-          reservationPricingSource = est.pricingSource;
-          reservationPricingDate = est.pricingEffectiveDate;
-          reservationExchangeRate = est.exchangeRateUsdToInr;
+    const computeWorstCaseCost = (tokens: { inputTokens: number; outputTokens: number }) => {
+      let costInr = "0.000000";
+      let pricingSource: string | undefined;
+      let pricingEffectiveDate: string | undefined;
+      let exchangeRateUsdToInr: string | undefined;
+      if (pricingReady && usdToInrRate !== undefined) {
+        let maxCostNum = -1;
+        for (const item of candidateProfiles) {
+          const est = calculateEstimatedCostInr({
+            inputTokens: tokens.inputTokens,
+            outputTokens: tokens.outputTokens,
+            profile: item.profile!,
+            usdToInrRate
+          });
+          const numeric = Number(est.costInr);
+          if (numeric > maxCostNum) {
+            maxCostNum = numeric;
+            costInr = est.costInr;
+            pricingSource = est.pricingSource;
+            pricingEffectiveDate = est.pricingEffectiveDate;
+            exchangeRateUsdToInr = est.exchangeRateUsdToInr;
+          }
         }
       }
-    }
+      return { costInr, pricingSource, pricingEffectiveDate, exchangeRateUsdToInr };
+    };
+
+    const gen1Tokens = estimateRequestTokens(sanitizedRequest);
+    const gen1ReserveTokens = gen1Tokens.inputTokens + gen1Tokens.outputTokens;
+    const gen1WorstCost = computeWorstCaseCost(gen1Tokens);
+
+    const repairTokens = compiledSchema
+      ? estimateRepairRequestTokens(sanitizedRequest, compiledSchema.schemaText)
+      : null;
+    const repairReserveTokens = repairTokens
+      ? repairTokens.inputTokens + repairTokens.outputTokens
+      : 0;
+    const repairWorstCost = repairTokens
+      ? computeWorstCaseCost(repairTokens)
+      : {
+          costInr: "0.000000",
+          pricingSource: undefined,
+          pricingEffectiveDate: undefined,
+          exchangeRateUsdToInr: undefined
+        };
+
+    const reserveTokens = gen1ReserveTokens + repairReserveTokens;
+    const reserveCostInr =
+      pricingReady && compiledSchema
+        ? addInr6(gen1WorstCost.costInr, repairWorstCost.costInr)
+        : gen1WorstCost.costInr;
+    const reservationPricingSource = gen1WorstCost.pricingSource;
+    const reservationPricingDate = gen1WorstCost.pricingEffectiveDate;
+    const reservationExchangeRate = gen1WorstCost.exchangeRateUsdToInr;
 
     let reservation;
     try {
@@ -873,7 +964,7 @@ export function createApp(options: CreateAppOptions = {}) {
         teamId: authResult.teamId,
         apiKeyId: authResult.apiKeyId,
         requestId,
-        stream: parsed.data.stream,
+        stream: sanitizedRequest.stream,
         reserveTokens,
         reserveCostInr,
         enforceInr: enforceInrRequested,
@@ -987,13 +1078,13 @@ export function createApp(options: CreateAppOptions = {}) {
       tenant,
       signal: c.req.raw.signal,
       timeoutMs: resolveTimeoutMs(env.PROVIDER_TIMEOUT_MS),
-      onStreamComplete: parsed.data.stream ? onStreamComplete : undefined
+      onStreamComplete: sanitizedRequest.stream ? onStreamComplete : undefined
     };
 
     const commonExecOptions = {
       candidates: plan.candidates,
       registry,
-      request: parsed.data,
+      request: sanitizedRequest,
       context: requestContext,
       chaosFailProvider: chaosDirective.active
         ? chaosDirective.failProvider
@@ -1006,7 +1097,7 @@ export function createApp(options: CreateAppOptions = {}) {
     };
 
     try {
-      if (parsed.data.stream) {
+      if (sanitizedRequest.stream) {
         const { result, diagnostics } =
           await executeStreamWithResilience(commonExecOptions);
 
@@ -1032,41 +1123,270 @@ export function createApp(options: CreateAppOptions = {}) {
       const { result, diagnostics } =
         await executeChatWithResilience(commonExecOptions);
 
-      const usage = result.data.usage;
-      const actualModel = result.data.model || diagnostics.model;
-      try {
-        if (usage) {
+      const buildCompletedSettlement = (
+        targetLedgerId: string,
+        genData: typeof result.data,
+        genDiag: typeof diagnostics,
+        genMeta: typeof result.meta,
+        unavailableEstimateTokens?: number,
+        unavailableEstimateCostInr?: string
+      ): UsageSettlementInput => {
+        const modelUsed = genData.model || genDiag.model;
+        if (genData.usage) {
           const cost = computeActualSettlementCost(
-            diagnostics.provider,
-            actualModel,
-            usage.prompt_tokens,
-            usage.completion_tokens
+            genDiag.provider,
+            modelUsed,
+            genData.usage.prompt_tokens,
+            genData.usage.completion_tokens
           );
-          await repo.settleUsage({
+          return {
             teamId: authResult.teamId,
-            ledgerId,
+            ledgerId: targetLedgerId,
             outcome: "completed",
-            provider: diagnostics.provider,
-            model: actualModel,
-            inputTokens: usage.prompt_tokens,
-            outputTokens: usage.completion_tokens,
-            totalTokens: usage.total_tokens,
+            provider: genDiag.provider,
+            model: modelUsed,
+            inputTokens: genData.usage.prompt_tokens,
+            outputTokens: genData.usage.completion_tokens,
+            totalTokens: genData.usage.total_tokens,
             estimatedCostInr: cost?.costInr,
             pricingSource: cost?.pricingSource,
             pricingEffectiveDate: cost?.pricingEffectiveDate,
             exchangeRateUsdToInr: cost?.exchangeRateUsdToInr,
-            providerMetering: result.meta.metering
-          });
-        } else {
-          await repo.settleUsage({
-            teamId: authResult.teamId,
-            ledgerId,
-            outcome: "completed_usage_unavailable",
-            provider: diagnostics.provider,
-            model: actualModel,
-            providerMetering: result.meta.metering
-          });
+            providerMetering: genMeta.metering
+          };
         }
+        return {
+          teamId: authResult.teamId,
+          ledgerId: targetLedgerId,
+          outcome: "completed_usage_unavailable",
+          provider: genDiag.provider,
+          model: modelUsed,
+          providerMetering: genMeta.metering,
+          unavailableEstimateTokens,
+          unavailableEstimateCostInr
+        };
+      };
+
+      const actualModel = result.data.model || diagnostics.model;
+
+      if (compiledSchema) {
+        const gen1Settlement = buildCompletedSettlement(
+          ledgerId,
+          result.data,
+          diagnostics,
+          result.meta,
+          gen1ReserveTokens,
+          gen1WorstCost.costInr
+        );
+        const gen1Validation = validateStructuredOutput(
+          compiledSchema,
+          result.data,
+          result.meta.reasoningOnly
+        );
+
+        if (gen1Validation.valid) {
+          try {
+            await repo.settleUsage(gen1Settlement);
+          } catch {
+            // Preserve valid completed response even if settlement encounters a transient error.
+          }
+          c.header("x-tomato-cache", "BYPASS");
+          c.header("x-tomato-schema-validated", "true");
+          c.header("x-tomato-repair-attempts", "0");
+          c.header("x-tomato-provider", diagnostics.provider);
+          c.header("x-tomato-model", diagnostics.model);
+          c.header("x-tomato-routing-mode", plan.mode);
+          c.header("x-tomato-fallback-count", String(diagnostics.fallbackCount));
+          c.header("x-tomato-retry-count", String(diagnostics.retryCount));
+          if (plan.routingPolicy) {
+            c.header("x-tomato-routing-policy", plan.routingPolicy);
+          }
+          return c.json(result.data, 200);
+        }
+
+        // First generation failed JSON Schema validation -> atomically settle gen1 and reserve exactly 1 repair.
+        const repairRequestId =
+          requestId.length > 121 ? `${requestId.slice(0, 121)}:repair` : `${requestId}:repair`;
+        let repairReservation;
+        try {
+          repairReservation = await repo.settleAndReserveRepair({
+            teamId: authResult.teamId,
+            apiKeyId: authResult.apiKeyId,
+            gen1Settlement,
+            repairRequestId,
+            repairReserveTokens,
+            repairReserveCostInr: repairWorstCost.costInr,
+            enforceInr: enforceInrRequested,
+            repairPricingSource: repairWorstCost.pricingSource,
+            repairPricingEffectiveDate: repairWorstCost.pricingEffectiveDate,
+            repairExchangeRateUsdToInr: repairWorstCost.exchangeRateUsdToInr
+          });
+        } catch {
+          await repo.settleUsage(gen1Settlement).catch(() => {});
+          return c.json(
+            createOpenAiError(
+              "Budget reservation service failed during schema repair.",
+              "api_error",
+              "budget_backend_error"
+            ),
+            500
+          );
+        }
+
+        if (!repairReservation.allowed) {
+          c.header("x-tomato-cache", "BYPASS");
+          c.header("x-tomato-schema-validated", "false");
+          c.header("x-tomato-repair-attempts", "0");
+          if (repairReservation.reason === "ledger_not_reserved") {
+            return c.json(
+              createOpenAiError(
+                "Unable to initiate schema repair reservation.",
+                "api_error",
+                "budget_backend_error"
+              ),
+              500
+            );
+          }
+          const msg =
+            repairReservation.reason === "team_token_budget_exceeded"
+              ? `Team monthly token budget (${repairReservation.limit}) exceeded for period ${repairReservation.periodStart} before schema repair.`
+              : `Team monthly INR spend budget (${repairReservation.limit}) exceeded for period ${repairReservation.periodStart} before schema repair.`;
+          return c.json(createOpenAiError(msg, "rate_limit_error", repairReservation.reason), 429);
+        }
+
+        const repairLedgerId = repairReservation.repairLedgerId;
+        const repairRequest = buildSchemaRepairRequest(
+          sanitizedRequest,
+          compiledSchema,
+          result.data,
+          gen1Validation.errors
+        );
+
+        let repairOut;
+        try {
+          repairOut = await executeChatWithResilience({
+            ...commonExecOptions,
+            request: repairRequest,
+            context: {
+              ...requestContext,
+              onStreamComplete: undefined
+            }
+          });
+        } catch (repairErr) {
+          const repairOutcome =
+            repairErr instanceof ProviderAdapterError && repairErr.code === "client_cancelled"
+              ? "cancelled"
+              : "failed";
+          await repo
+            .settleUsage({
+              teamId: authResult.teamId,
+              ledgerId: repairLedgerId,
+              outcome: repairOutcome,
+              provider: repairErr instanceof ProviderAdapterError ? repairErr.provider : undefined,
+              errorCode: repairErr instanceof ProviderAdapterError ? repairErr.code : "internal_error"
+            })
+            .catch(() => {});
+
+          c.header("x-tomato-cache", "BYPASS");
+          c.header("x-tomato-schema-validated", "false");
+          c.header("x-tomato-repair-attempts", "1");
+          if (repairErr instanceof ProviderAdapterError) {
+            if (repairErr.retryAfterSeconds !== undefined) {
+              c.header("retry-after", String(repairErr.retryAfterSeconds));
+            }
+            c.header("x-tomato-provider", repairErr.provider);
+            c.header("x-tomato-routing-mode", plan.mode);
+            if (plan.routingPolicy) {
+              c.header("x-tomato-routing-policy", plan.routingPolicy);
+            }
+            return c.json(
+              createOpenAiError(repairErr.message, repairErr.errorType, repairErr.code),
+              asHttpStatus(repairErr.statusCode)
+            );
+          }
+          return c.json(
+            createOpenAiError(
+              "An unexpected internal error occurred during schema repair.",
+              "api_error",
+              "internal_error"
+            ),
+            500
+          );
+        }
+
+        const gen2Settlement = buildCompletedSettlement(
+          repairLedgerId,
+          repairOut.result.data,
+          repairOut.diagnostics,
+          repairOut.result.meta
+        );
+        try {
+          await repo.settleUsage(gen2Settlement);
+        } catch {
+          // Preserve primary validation response.
+        }
+
+        c.header("x-tomato-cache", "BYPASS");
+        c.header("x-tomato-repair-attempts", "1");
+        c.header("x-tomato-provider", repairOut.diagnostics.provider);
+        c.header("x-tomato-model", repairOut.diagnostics.model);
+        c.header("x-tomato-routing-mode", plan.mode);
+        c.header(
+          "x-tomato-fallback-count",
+          String(diagnostics.fallbackCount + repairOut.diagnostics.fallbackCount)
+        );
+        c.header(
+          "x-tomato-retry-count",
+          String(diagnostics.retryCount + repairOut.diagnostics.retryCount)
+        );
+        if (plan.routingPolicy) {
+          c.header("x-tomato-routing-policy", plan.routingPolicy);
+        }
+
+        const gen2Validation = validateStructuredOutput(
+          compiledSchema,
+          repairOut.result.data,
+          repairOut.result.meta.reasoningOnly
+        );
+        if (!gen2Validation.valid) {
+          c.header("x-tomato-schema-validated", "false");
+          return c.json(
+            createOpenAiError(
+              "Assistant output failed JSON Schema validation after one repair attempt.",
+              "provider_error",
+              "response_schema_validation_failed"
+            ),
+            502
+          );
+        }
+
+        c.header("x-tomato-schema-validated", "true");
+        // Combine usage only when both generations reported actual counts; per-generation rows live in usage_ledger.
+        const combinedUsage =
+          result.data.usage && repairOut.result.data.usage
+            ? {
+                prompt_tokens:
+                  result.data.usage.prompt_tokens + repairOut.result.data.usage.prompt_tokens,
+                completion_tokens:
+                  result.data.usage.completion_tokens +
+                  repairOut.result.data.usage.completion_tokens,
+                total_tokens:
+                  result.data.usage.total_tokens + repairOut.result.data.usage.total_tokens
+              }
+            : undefined;
+        const responsePayload = combinedUsage
+          ? { ...repairOut.result.data, usage: combinedUsage }
+          : (() => {
+              const { usage: _omitted, ...rest } = repairOut.result.data;
+              return rest;
+            })();
+        return c.json(responsePayload, 200);
+      }
+
+      try {
+        await repo.settleUsage(
+          buildCompletedSettlement(ledgerId, result.data, diagnostics, result.meta)
+        );
       } catch {
         // Never convert a completed upstream response into a 500 on settlement error.
       }
@@ -1076,6 +1396,8 @@ export function createApp(options: CreateAppOptions = {}) {
         cacheRepo &&
         cacheKeys &&
         queryEmbedding &&
+        !piiResult.piiDetected &&
+        sanitizedRequest.response_format === undefined &&
         isCacheableCompletionResponse(result.data, result.meta.reasoningOnly)
       ) {
         try {

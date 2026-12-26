@@ -106,6 +106,40 @@ export const StreamOptionsSchema = z.object({
 });
 export type StreamOptions = z.infer<typeof StreamOptionsSchema>;
 
+export const ResponseFormatTextSchema = z.object({
+  type: z.literal("text")
+});
+
+export const ResponseFormatJsonObjectSchema = z.object({
+  type: z.literal("json_object")
+});
+
+export const ResponseFormatJsonSchemaSpecSchema = z.object({
+  name: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(/^[a-zA-Z0-9_-]+$/),
+  description: z.string().max(1024).optional(),
+  schema: JsonSchemaObjectSchema,
+  strict: z.boolean().optional()
+});
+export type ResponseFormatJsonSchemaSpec = z.infer<
+  typeof ResponseFormatJsonSchemaSpecSchema
+>;
+
+export const ResponseFormatJsonSchemaSchema = z.object({
+  type: z.literal("json_schema"),
+  json_schema: ResponseFormatJsonSchemaSpecSchema
+});
+
+export const ResponseFormatSchema = z.discriminatedUnion("type", [
+  ResponseFormatTextSchema,
+  ResponseFormatJsonObjectSchema,
+  ResponseFormatJsonSchemaSchema
+]);
+export type ResponseFormat = z.infer<typeof ResponseFormatSchema>;
+
 export const ChatCompletionRequestSchema = z
   .object({
     model: z.string().min(1),
@@ -120,6 +154,7 @@ export const ChatCompletionRequestSchema = z
     stream: z.boolean().optional().default(false),
     stream_options: StreamOptionsSchema.optional(),
     stop: z.union([z.string(), z.array(z.string()).min(1).max(4)]).optional(),
+    response_format: ResponseFormatSchema.optional(),
     user: z.string().min(1).max(256).optional()
   })
   .superRefine((req, ctx) => {

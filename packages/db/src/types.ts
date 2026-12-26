@@ -150,7 +150,44 @@ export interface UsageSettlementInput {
   readonly exchangeRateUsdToInr?: string;
   readonly providerMetering?: ProviderMeteringMetadata;
   readonly errorCode?: string;
+  readonly unavailableEstimateTokens?: number;
+  readonly unavailableEstimateCostInr?: string;
 }
+
+export interface SettleAndReserveRepairInput {
+  readonly teamId: string;
+  readonly apiKeyId: string;
+  readonly gen1Settlement: UsageSettlementInput;
+  readonly repairRequestId: string;
+  readonly repairReserveTokens: number;
+  readonly repairReserveCostInr: string;
+  readonly enforceInr: boolean;
+  readonly repairPricingSource?: string;
+  readonly repairPricingEffectiveDate?: string;
+  readonly repairExchangeRateUsdToInr?: string;
+}
+
+export type SettleAndReserveRepairResult =
+  | {
+      readonly settled: true;
+      readonly allowed: true;
+      readonly repairLedgerId: string;
+      readonly periodStart: string;
+      readonly reservedTokens: number;
+      readonly reservedCostInr: string;
+    }
+  | {
+      readonly settled: boolean;
+      readonly allowed: false;
+      readonly reason:
+        | "team_token_budget_exceeded"
+        | "team_spend_budget_exceeded"
+        | "ledger_not_reserved";
+      readonly periodStart: string;
+      readonly limit: string;
+      readonly used: string;
+      readonly reserved: string;
+    };
 
 export interface TeamUsagePeriodRecord {
   readonly teamId: string;
@@ -215,6 +252,9 @@ export interface TeamRepository {
   ): Promise<RpmCheckResult>;
   reserveTeamBudget(input: BudgetReservationInput): Promise<BudgetReservationResult>;
   settleUsage(input: UsageSettlementInput): Promise<boolean>;
+  settleAndReserveRepair(
+    input: SettleAndReserveRepairInput
+  ): Promise<SettleAndReserveRepairResult>;
   getUsagePeriod(
     teamId: string,
     periodStart?: string

@@ -78,6 +78,9 @@ export function buildGroqRequestBody(
   if (request.stop !== undefined) {
     body.stop = request.stop;
   }
+  if (request.response_format !== undefined) {
+    body.response_format = request.response_format;
+  }
   if (request.user !== undefined) {
     body.user = request.user;
   }

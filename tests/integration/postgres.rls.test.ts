@@ -773,4 +773,178 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
     expect(statsB.writes).toBe(1);
     expect(statsB.hit_rate).toBe(0);
   });
+
+  it("M5: enforces blocked_topics with zero reservations and atomically settles + reserves repair on PostgreSQL 16 via tomato_app", async () => {
+    const repo = createPostgresTeamRepository(appDatabaseUrl!);
+    const nowMs = 1_766_770_000_000;
+
+    // 1. Blocked topic creates zero ledger rows and zero provider/embedding calls
+    const blockedTeam = await repo.provisionTeam({
+      name: "pg-m5-blocked",
+      blockedTopics: ["medical advice"],
+      tokenBudget: 5000,
+      budgetInr: 50
+    });
+    createdTeamIds.push(blockedTeam.teamId);
+    const blockedFetch = vi.fn<typeof fetch>();
+    const appBlocked = createApp({ fetchImpl: blockedFetch });
+    const blockedRes = await appBlocked.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${blockedTeam.apiKey}` },
+        body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "Please give medical advice." }] })
+      },
+      {
+        ENVIRONMENT: "test",
+        SERVICE_VERSION: "0.1.0",
+        DATABASE_URL: appDatabaseUrl!,
+        GROQ_API_KEY: "gsk_mock_m5_pg_1234",
+        CLOUDFLARE_ACCOUNT_ID: "acct-m5-pg",
+        CLOUDFLARE_API_TOKEN: "cf_mock_m5_pg_1234",
+        SEMANTIC_CACHE_ENABLED: "true"
+      }
+    );
+    expect(blockedRes.status).toBe(403);
+    expect(blockedFetch).not.toHaveBeenCalled();
+    expect(await repo.listUsageLedger(blockedTeam.teamId)).toHaveLength(0);
+
+    // 2. Atomic settleAndReserveRepair across Groq -> Cloudflare Neurons metering
+    const repTeam = await repo.provisionTeam({
+      name: "pg-m5-repair",
+      tokenBudget: 5000,
+      budgetInr: 100
+    });
+    createdTeamIds.push(repTeam.teamId);
+
+    const r1 = await repo.reserveTeamBudget({
+      teamId: repTeam.teamId,
+      apiKeyId: repTeam.apiKeyId,
+      requestId: "pg-rep-1",
+      stream: false,
+      reserveTokens: 400,
+      reserveCostInr: "0.050000",
+      enforceInr: true,
+      pricingSource: "pg-test-fixture",
+      pricingEffectiveDate: "2026-12-26",
+      exchangeRateUsdToInr: "84.0000",
+      nowMs
+    });
+    expect(r1.allowed).toBe(true);
+    if (!r1.allowed) return;
+
+    const split = await repo.settleAndReserveRepair({
+      teamId: repTeam.teamId,
+      apiKeyId: repTeam.apiKeyId,
+      gen1Settlement: {
+        teamId: repTeam.teamId,
+        ledgerId: r1.ledgerId,
+        outcome: "completed",
+        provider: "groq",
+        model: "openai/gpt-oss-20b",
+        inputTokens: 12,
+        outputTokens: 8,
+        totalTokens: 20,
+        estimatedCostInr: "0.002000"
+      },
+      repairRequestId: "pg-rep-1:repair",
+      repairReserveTokens: 200,
+      repairReserveCostInr: "0.025000",
+      enforceInr: true,
+      repairPricingSource: "pg-test-fixture",
+      repairPricingEffectiveDate: "2026-12-26",
+      repairExchangeRateUsdToInr: "84.0000"
+    });
+    expect(split.allowed).toBe(true);
+    if (!split.allowed) return;
+
+    // Duplicate settleAndReserveRepair is idempotent (rejected as already settled)
+    const dupSplit = await repo.settleAndReserveRepair({
+      teamId: repTeam.teamId,
+      apiKeyId: repTeam.apiKeyId,
+      gen1Settlement: {
+        teamId: repTeam.teamId,
+        ledgerId: r1.ledgerId,
+        outcome: "completed",
+        provider: "groq",
+        model: "openai/gpt-oss-20b",
+        inputTokens: 12,
+        outputTokens: 8,
+        totalTokens: 20,
+        estimatedCostInr: "0.002000"
+      },
+      repairRequestId: "pg-rep-1:repair-dup",
+      repairReserveTokens: 200,
+      repairReserveCostInr: "0.025000",
+      enforceInr: true
+    });
+    expect(dupSplit.settled).toBe(false);
+    expect(dupSplit.allowed).toBe(false);
+
+    await repo.settleUsage({
+      teamId: repTeam.teamId,
+      ledgerId: split.repairLedgerId,
+      outcome: "completed",
+      provider: "cloudflare-workers-ai",
+      model: "@cf/zai-org/glm-4.7-flash",
+      inputTokens: 30,
+      outputTokens: 10,
+      totalTokens: 40,
+      estimatedCostInr: "0.003000",
+      providerMetering: { neurons: 1.5 }
+    });
+
+    const period = await repo.getUsagePeriod(repTeam.teamId, getUtcMonthPeriodStart(nowMs));
+    expect(period?.tokensUsed).toBe(60);
+    expect(period?.tokensReserved).toBe(0);
+    expect(period?.spendInr).toBe("0.005000");
+
+    const rows = await repo.listUsageLedger(repTeam.teamId);
+    expect(rows).toHaveLength(2);
+    expect(rows.find((r) => r.requestId === "pg-rep-1")?.provider).toBe("groq");
+    expect(rows.find((r) => r.requestId === "pg-rep-1:repair")?.providerMetering?.neurons).toBe(1.5);
+
+    // 3. Gen1 overage prevents repair reservation while keeping gen1 usage recorded
+    const overTeam = await repo.provisionTeam({ name: "pg-m5-over", tokenBudget: 500, budgetInr: 100 });
+    createdTeamIds.push(overTeam.teamId);
+    const overInit = await repo.reserveTeamBudget({
+      teamId: overTeam.teamId,
+      apiKeyId: overTeam.apiKeyId,
+      requestId: "pg-over-rep",
+      stream: false,
+      reserveTokens: 300,
+      reserveCostInr: "0.000000",
+      enforceInr: false,
+      nowMs
+    });
+    expect(overInit.allowed).toBe(true);
+    if (!overInit.allowed) return;
+    const blockedRepair = await repo.settleAndReserveRepair({
+      teamId: overTeam.teamId,
+      apiKeyId: overTeam.apiKeyId,
+      gen1Settlement: {
+        teamId: overTeam.teamId,
+        ledgerId: overInit.ledgerId,
+        outcome: "completed",
+        provider: "groq",
+        model: "openai/gpt-oss-20b",
+        inputTokens: 250,
+        outputTokens: 150,
+        totalTokens: 400
+      },
+      repairRequestId: "pg-over-rep:repair",
+      repairReserveTokens: 200,
+      repairReserveCostInr: "0.000000",
+      enforceInr: false
+    });
+    expect(blockedRepair.settled).toBe(true);
+    expect(blockedRepair.allowed).toBe(false);
+    if (!blockedRepair.allowed) {
+      expect(blockedRepair.reason).toBe("team_token_budget_exceeded");
+    }
+    const overPeriod = await repo.getUsagePeriod(overTeam.teamId, getUtcMonthPeriodStart(nowMs));
+    expect(overPeriod?.tokensUsed).toBe(400);
+    expect(overPeriod?.tokensReserved).toBe(0);
+    expect(await repo.listUsageLedger(overTeam.teamId)).toHaveLength(1);
+  });
 });

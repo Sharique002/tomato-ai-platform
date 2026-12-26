@@ -28,6 +28,8 @@ import {
   type ProvisionTeamInput,
   type ProvisionTeamResult,
   type RpmCheckResult,
+  type SettleAndReserveRepairInput,
+  type SettleAndReserveRepairResult,
   type TeamRecord,
   type TeamRepository,
   type AccountingSource,
@@ -168,6 +170,142 @@ function parseRoutingPolicy(raw: string): RoutingPolicy {
 
 function parseProviderId(raw: string): ProviderId {
   return ProviderIdSchema.parse(raw);
+}
+
+async function settleLedgerRowInTx(
+  tx: { query: <R extends Record<string, unknown>>(text: string, values?: unknown[]) => Promise<{ rows: R[] }> },
+  input: UsageSettlementInput
+): Promise<{ settled: boolean; periodStart?: string }> {
+  const ledgerRes = await tx.query<{
+    status: string;
+    period_start: Date | string;
+    reserved_tokens: string | number;
+    reserved_cost_inr: string;
+    pricing_source: string | null;
+  }>(
+    `SELECT status, period_start, reserved_tokens, reserved_cost_inr, pricing_source
+     FROM usage_ledger
+     WHERE id = $1
+     FOR UPDATE`,
+    [input.ledgerId]
+  );
+  const ledger = ledgerRes.rows[0];
+  if (!ledger || ledger.status !== "reserved") {
+    return { settled: false };
+  }
+
+  const periodStart = toDateString(ledger.period_start);
+  const hasActualUsage =
+    input.outcome === "completed" &&
+    input.totalTokens !== undefined &&
+    input.inputTokens !== undefined &&
+    input.outputTokens !== undefined;
+  const isUnavailableCompletion =
+    !hasActualUsage &&
+    (input.outcome === "completed" ||
+      input.outcome === "completed_usage_unavailable");
+
+  const actualTokens = hasActualUsage ? input.totalTokens! : 0;
+  const actualCostInr =
+    hasActualUsage && input.estimatedCostInr !== undefined
+      ? input.estimatedCostInr
+      : "0.000000";
+
+  // On completed_usage_unavailable, convert the reservation (or gen-1 scoped estimate override)
+  // into separately tracked estimated usage so successful inference cannot bypass budgets.
+  const estimatedTokensToCharge = isUnavailableCompletion
+    ? (input.unavailableEstimateTokens ?? Number(ledger.reserved_tokens))
+    : 0;
+  const hasPricingReservation = ledger.pricing_source !== null;
+  const estimatedSpendToCharge =
+    isUnavailableCompletion && hasPricingReservation
+      ? (input.unavailableEstimateCostInr ?? ledger.reserved_cost_inr)
+      : "0.000000";
+
+  const ledgerStatus = hasActualUsage
+    ? "completed"
+    : isUnavailableCompletion
+      ? "completed_usage_unavailable"
+      : input.outcome;
+  const accountingSource: AccountingSource = hasActualUsage
+    ? "provider_reported"
+    : isUnavailableCompletion
+      ? "reservation_estimate"
+      : "released";
+
+  await tx.query(
+    `UPDATE team_usage_periods
+        SET tokens_reserved = GREATEST(0, tokens_reserved - $3::bigint),
+            spend_reserved_inr = GREATEST(0, spend_reserved_inr - $4::numeric(14,6)),
+            tokens_used = tokens_used + $5::bigint,
+            spend_inr = spend_inr + $6::numeric(14,6),
+            estimated_tokens_used = estimated_tokens_used + $7::bigint,
+            estimated_spend_inr = estimated_spend_inr + $8::numeric(14,6),
+            updated_at = NOW()
+      WHERE team_id = $1 AND period_start = $2::date`,
+    [
+      input.teamId,
+      periodStart,
+      ledger.reserved_tokens,
+      ledger.reserved_cost_inr,
+      actualTokens,
+      actualCostInr,
+      estimatedTokensToCharge,
+      estimatedSpendToCharge
+    ]
+  );
+
+  await tx.query(
+    `UPDATE usage_ledger
+        SET status = $2,
+            provider = $3,
+            model = $4,
+            input_tokens = $5,
+            output_tokens = $6,
+            total_tokens = $7::integer,
+            estimated_cost_inr = $8::numeric(14,6),
+            estimated_tokens = $9::bigint,
+            estimated_usage_cost_inr = $10::numeric(14,6),
+            accounting_source = $11,
+            overage_tokens = CASE
+              WHEN $15::boolean THEN GREATEST(0::bigint, ($7::integer)::bigint - reserved_tokens)
+              ELSE 0::bigint
+            END,
+            overage_cost_inr = CASE
+              WHEN $15::boolean AND $8::numeric(14,6) IS NOT NULL
+                THEN GREATEST(0::numeric(14,6), $8::numeric(14,6) - reserved_cost_inr)
+              ELSE 0::numeric(14,6)
+            END,
+            pricing_source = COALESCE($12, pricing_source),
+            pricing_effective_date = COALESCE($13, pricing_effective_date),
+            exchange_rate_usd_to_inr = COALESCE($14::numeric(12,4), exchange_rate_usd_to_inr),
+            provider_metering = $16::jsonb,
+            usage_available = $15::boolean,
+            error_code = $17,
+            settled_at = NOW()
+      WHERE id = $1`,
+    [
+      input.ledgerId,
+      ledgerStatus,
+      input.provider ?? null,
+      input.model ?? null,
+      hasActualUsage ? input.inputTokens! : null,
+      hasActualUsage ? input.outputTokens! : null,
+      hasActualUsage ? input.totalTokens! : null,
+      hasActualUsage && input.estimatedCostInr !== undefined ? input.estimatedCostInr : null,
+      isUnavailableCompletion ? estimatedTokensToCharge : null,
+      isUnavailableCompletion && hasPricingReservation ? estimatedSpendToCharge : null,
+      accountingSource,
+      input.pricingSource ?? null,
+      input.pricingEffectiveDate ?? null,
+      input.exchangeRateUsdToInr ?? null,
+      hasActualUsage,
+      input.providerMetering ? JSON.stringify(input.providerMetering) : null,
+      input.errorCode ?? null
+    ]
+  );
+
+  return { settled: true, periodStart };
 }
 
 export function createTeamRepository(run: DbRunner): TeamRepository {
@@ -523,136 +661,157 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
     async settleUsage(input: UsageSettlementInput): Promise<boolean> {
       return run(async (client) => {
         return withTenantTransaction(client, input.teamId, async (tx) => {
-          const ledgerRes = await tx.query<{
-            status: string;
-            period_start: Date | string;
-            reserved_tokens: string | number;
-            reserved_cost_inr: string;
-            pricing_source: string | null;
+          const settled = await settleLedgerRowInTx(tx, input);
+          return settled.settled;
+        });
+      });
+    },
+
+    async settleAndReserveRepair(
+      input: SettleAndReserveRepairInput
+    ): Promise<SettleAndReserveRepairResult> {
+      return run(async (client) => {
+        return withTenantTransaction(client, input.teamId, async (tx) => {
+          const teamRes = await tx.query<{
+            token_budget: string | number;
+            budget_inr: string;
           }>(
-            `SELECT status, period_start, reserved_tokens, reserved_cost_inr, pricing_source
-             FROM usage_ledger
-             WHERE id = $1
-             FOR UPDATE`,
-            [input.ledgerId]
+            `SELECT token_budget, budget_inr FROM teams WHERE id = $1 FOR UPDATE`,
+            [input.teamId]
           );
-          const ledger = ledgerRes.rows[0];
-          if (!ledger || ledger.status !== "reserved") {
-            return false;
+          const teamRow = teamRes.rows[0];
+          if (!teamRow) {
+            throw new Error("Authenticated team not found for repair budget reservation.");
           }
 
-          const periodStart = toDateString(ledger.period_start);
-          const hasActualUsage =
-            input.outcome === "completed" &&
-            input.totalTokens !== undefined &&
-            input.inputTokens !== undefined &&
-            input.outputTokens !== undefined;
-          const isUnavailableCompletion =
-            !hasActualUsage &&
-            (input.outcome === "completed" ||
-              input.outcome === "completed_usage_unavailable");
+          const settled = await settleLedgerRowInTx(tx, input.gen1Settlement);
+          if (!settled.settled || !settled.periodStart) {
+            return {
+              settled: false,
+              allowed: false,
+              reason: "ledger_not_reserved",
+              periodStart: "",
+              limit: "0",
+              used: "0",
+              reserved: "0"
+            };
+          }
 
-          const actualTokens = hasActualUsage ? input.totalTokens! : 0;
-          const actualCostInr =
-            hasActualUsage && input.estimatedCostInr !== undefined
-              ? input.estimatedCostInr
-              : "0.000000";
+          const periodStart = settled.periodStart;
+          const checkRes = await tx.query<{
+            token_ok: boolean;
+            spend_ok: boolean;
+            tokens_used: string | number;
+            tokens_reserved: string | number;
+            spend_inr: string;
+            spend_reserved_inr: string;
+          }>(
+            `SELECT
+               (p.tokens_used + p.estimated_tokens_used + p.tokens_reserved + $3::bigint) <= $4::bigint AS token_ok,
+               (p.spend_inr + p.estimated_spend_inr + p.spend_reserved_inr + $5::numeric(14,6)) <= $6::numeric(14,4) AS spend_ok,
+               (p.tokens_used + p.estimated_tokens_used) AS tokens_used,
+               p.tokens_reserved,
+               (p.spend_inr + p.estimated_spend_inr) AS spend_inr,
+               p.spend_reserved_inr
+             FROM team_usage_periods AS p
+             WHERE p.team_id = $1 AND p.period_start = $2::date
+             FOR UPDATE`,
+            [
+              input.teamId,
+              periodStart,
+              input.repairReserveTokens,
+              teamRow.token_budget,
+              input.repairReserveCostInr,
+              teamRow.budget_inr
+            ]
+          );
 
-          // On completed_usage_unavailable, convert the reservation into separately
-          // tracked estimated usage so successful inference cannot bypass budgets.
-          const estimatedTokensToCharge = isUnavailableCompletion
-            ? Number(ledger.reserved_tokens)
-            : 0;
-          const hasPricingReservation = ledger.pricing_source !== null;
-          const estimatedSpendToCharge =
-            isUnavailableCompletion && hasPricingReservation
-              ? ledger.reserved_cost_inr
-              : "0.000000";
+          const state = checkRes.rows[0];
+          if (!state) {
+            throw new Error("Usage period row could not be locked for repair reservation.");
+          }
 
-          const ledgerStatus = hasActualUsage
-            ? "completed"
-            : isUnavailableCompletion
-              ? "completed_usage_unavailable"
-              : input.outcome;
-          const accountingSource: AccountingSource = hasActualUsage
-            ? "provider_reported"
-            : isUnavailableCompletion
-              ? "reservation_estimate"
-              : "released";
+          if (!state.token_ok) {
+            return {
+              settled: true,
+              allowed: false,
+              reason: "team_token_budget_exceeded",
+              periodStart,
+              limit: String(teamRow.token_budget),
+              used: String(state.tokens_used),
+              reserved: String(state.tokens_reserved)
+            };
+          }
+
+          if (input.enforceInr && !state.spend_ok) {
+            return {
+              settled: true,
+              allowed: false,
+              reason: "team_spend_budget_exceeded",
+              periodStart,
+              limit: String(teamRow.budget_inr),
+              used: String(state.spend_inr),
+              reserved: String(state.spend_reserved_inr)
+            };
+          }
 
           await tx.query(
             `UPDATE team_usage_periods
-                SET tokens_reserved = GREATEST(0, tokens_reserved - $3::bigint),
-                    spend_reserved_inr = GREATEST(0, spend_reserved_inr - $4::numeric(14,6)),
-                    tokens_used = tokens_used + $5::bigint,
-                    spend_inr = spend_inr + $6::numeric(14,6),
-                    estimated_tokens_used = estimated_tokens_used + $7::bigint,
-                    estimated_spend_inr = estimated_spend_inr + $8::numeric(14,6),
+                SET tokens_reserved = tokens_reserved + $3::bigint,
+                    spend_reserved_inr = spend_reserved_inr + $4::numeric(14,6),
                     updated_at = NOW()
               WHERE team_id = $1 AND period_start = $2::date`,
             [
               input.teamId,
               periodStart,
-              ledger.reserved_tokens,
-              ledger.reserved_cost_inr,
-              actualTokens,
-              actualCostInr,
-              estimatedTokensToCharge,
-              estimatedSpendToCharge
+              input.repairReserveTokens,
+              input.repairReserveCostInr
             ]
           );
 
-          await tx.query(
-            `UPDATE usage_ledger
-                SET status = $2,
-                    provider = $3,
-                    model = $4,
-                    input_tokens = $5,
-                    output_tokens = $6,
-                    total_tokens = $7::integer,
-                    estimated_cost_inr = $8::numeric(14,6),
-                    estimated_tokens = $9::bigint,
-                    estimated_usage_cost_inr = $10::numeric(14,6),
-                    accounting_source = $11,
-                    overage_tokens = CASE
-                      WHEN $15::boolean THEN GREATEST(0::bigint, ($7::integer)::bigint - reserved_tokens)
-                      ELSE 0::bigint
-                    END,
-                    overage_cost_inr = CASE
-                      WHEN $15::boolean AND $8::numeric(14,6) IS NOT NULL
-                        THEN GREATEST(0::numeric(14,6), $8::numeric(14,6) - reserved_cost_inr)
-                      ELSE 0::numeric(14,6)
-                    END,
-                    pricing_source = COALESCE($12, pricing_source),
-                    pricing_effective_date = COALESCE($13, pricing_effective_date),
-                    exchange_rate_usd_to_inr = COALESCE($14::numeric(12,4), exchange_rate_usd_to_inr),
-                    provider_metering = $16::jsonb,
-                    usage_available = $15::boolean,
-                    error_code = $17,
-                    settled_at = NOW()
-              WHERE id = $1`,
+          const repairRes = await tx.query<{ id: string }>(
+            `INSERT INTO usage_ledger (
+               request_id,
+               team_id,
+               api_key_id,
+               period_start,
+               stream,
+               status,
+               reserved_tokens,
+               reserved_cost_inr,
+               cost_is_estimate,
+               pricing_source,
+               pricing_effective_date,
+               exchange_rate_usd_to_inr
+             )
+             VALUES ($1, $2, $3, $4::date, FALSE, 'reserved', $5::bigint, $6::numeric(14,6), TRUE, $7, $8, $9::numeric(12,4))
+             RETURNING id`,
             [
-              input.ledgerId,
-              ledgerStatus,
-              input.provider ?? null,
-              input.model ?? null,
-              hasActualUsage ? input.inputTokens! : null,
-              hasActualUsage ? input.outputTokens! : null,
-              hasActualUsage ? input.totalTokens! : null,
-              hasActualUsage && input.estimatedCostInr !== undefined ? input.estimatedCostInr : null,
-              isUnavailableCompletion ? estimatedTokensToCharge : null,
-              isUnavailableCompletion && hasPricingReservation ? estimatedSpendToCharge : null,
-              accountingSource,
-              input.pricingSource ?? null,
-              input.pricingEffectiveDate ?? null,
-              input.exchangeRateUsdToInr ?? null,
-              hasActualUsage,
-              input.providerMetering ? JSON.stringify(input.providerMetering) : null,
-              input.errorCode ?? null
+              input.repairRequestId,
+              input.teamId,
+              input.apiKeyId,
+              periodStart,
+              input.repairReserveTokens,
+              input.repairReserveCostInr,
+              input.repairPricingSource ?? null,
+              input.repairPricingEffectiveDate ?? null,
+              input.repairExchangeRateUsdToInr ?? null
             ]
           );
 
-          return true;
+          const repairRow = repairRes.rows[0];
+          if (!repairRow) {
+            throw new Error("Failed to insert repair usage ledger reservation.");
+          }
+
+          return {
+            settled: true,
+            allowed: true,
+            repairLedgerId: repairRow.id,
+            periodStart,
+            reservedTokens: input.repairReserveTokens,
+            reservedCostInr: input.repairReserveCostInr
+          };
         });
       });
     },

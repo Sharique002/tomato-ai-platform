@@ -138,6 +138,9 @@ export function evaluateCacheEligibility(
   ) {
     return { eligible: false, reason: "tool_calling" };
   }
+  if (request.response_format !== undefined) {
+    return { eligible: false, reason: "response_format" };
+  }
   if (request.user !== undefined) {
     return { eligible: false, reason: "personalized_request" };
   }

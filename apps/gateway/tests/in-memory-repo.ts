@@ -9,6 +9,8 @@ import {
   type BudgetReservationInput,
   type BudgetReservationResult,
   type ProvisionTeamInput,
+  type SettleAndReserveRepairInput,
+  type SettleAndReserveRepairResult,
   type TeamRepository,
   type TeamUsagePeriodRecord,
   type UsageLedgerRecord,
@@ -327,8 +329,13 @@ export function createInMemoryTeamRepo(): TeamRepository & {
         (input.outcome === "completed" ||
           input.outcome === "completed_usage_unavailable");
       const hasPricing = entry.pricingSource !== null;
-      const estTokens = isUnavailable ? entry.reservedTokens : null;
-      const estCost = isUnavailable && hasPricing ? entry.reservedCostInr : null;
+      const estTokens = isUnavailable
+        ? (input.unavailableEstimateTokens ?? entry.reservedTokens)
+        : null;
+      const estCost =
+        isUnavailable && hasPricing
+          ? (input.unavailableEstimateCostInr ?? entry.reservedCostInr)
+          : null;
       const overageTokens = hasActualUsage
         ? Math.max(0, input.totalTokens! - entry.reservedTokens)
         : 0;
@@ -354,9 +361,9 @@ export function createInMemoryTeamRepo(): TeamRepository & {
             period.spendInr += Number(input.estimatedCostInr);
           }
         } else if (isUnavailable) {
-          period.estimatedTokensUsed += entry.reservedTokens;
-          if (hasPricing) {
-            period.estimatedSpendInr += Number(entry.reservedCostInr);
+          period.estimatedTokensUsed += estTokens!;
+          if (hasPricing && estCost !== null) {
+            period.estimatedSpendInr += Number(estCost);
           }
         }
       }
@@ -391,6 +398,99 @@ export function createInMemoryTeamRepo(): TeamRepository & {
         settledAt: new Date().toISOString()
       });
       return true;
+    },
+    async settleAndReserveRepair(
+      input: SettleAndReserveRepairInput
+    ): Promise<SettleAndReserveRepairResult> {
+      const team = teams.get(input.teamId);
+      if (!team) throw new Error("Team not found");
+      const entry = ledger.get(input.gen1Settlement.ledgerId);
+      if (!entry || entry.teamId !== input.teamId || entry.status !== "reserved") {
+        return {
+          settled: false,
+          allowed: false,
+          reason: "ledger_not_reserved",
+          periodStart: "",
+          limit: "0",
+          used: "0",
+          reserved: "0"
+        };
+      }
+      const periodStart = entry.periodStart;
+      await this.settleUsage(input.gen1Settlement);
+      const period = periods.get(`${input.teamId}:${periodStart}`);
+      if (!period) throw new Error("Period not found");
+
+      const projectedTokens =
+        period.tokensUsed + period.estimatedTokensUsed + period.tokensReserved + input.repairReserveTokens;
+      if (projectedTokens > team.tokenBudget) {
+        return {
+          settled: true,
+          allowed: false,
+          reason: "team_token_budget_exceeded",
+          periodStart,
+          limit: String(team.tokenBudget),
+          used: String(period.tokensUsed + period.estimatedTokensUsed),
+          reserved: String(period.tokensReserved)
+        };
+      }
+
+      const projectedSpend =
+        period.spendInr + period.estimatedSpendInr + period.spendReservedInr + Number(input.repairReserveCostInr);
+      if (input.enforceInr && projectedSpend > Number(team.budgetInr) + 1e-9) {
+        return {
+          settled: true,
+          allowed: false,
+          reason: "team_spend_budget_exceeded",
+          periodStart,
+          limit: team.budgetInr,
+          used: (period.spendInr + period.estimatedSpendInr).toFixed(6),
+          reserved: period.spendReservedInr.toFixed(6)
+        };
+      }
+
+      period.tokensReserved += input.repairReserveTokens;
+      period.spendReservedInr += Number(input.repairReserveCostInr);
+      const repairLedgerId = crypto.randomUUID();
+      ledger.set(repairLedgerId, {
+        id: repairLedgerId,
+        requestId: input.repairRequestId,
+        teamId: input.teamId,
+        apiKeyId: input.apiKeyId,
+        periodStart,
+        provider: null,
+        model: null,
+        stream: false,
+        status: "reserved",
+        reservedTokens: input.repairReserveTokens,
+        reservedCostInr: input.repairReserveCostInr,
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        estimatedCostInr: null,
+        estimatedTokens: null,
+        estimatedUsageCostInr: null,
+        accountingSource: "pending",
+        overageTokens: 0,
+        overageCostInr: "0.000000",
+        costIsEstimate: true,
+        pricingSource: input.repairPricingSource ?? null,
+        pricingEffectiveDate: input.repairPricingEffectiveDate ?? null,
+        exchangeRateUsdToInr: input.repairExchangeRateUsdToInr ?? null,
+        providerMetering: null,
+        usageAvailable: false,
+        errorCode: null,
+        createdAt: new Date().toISOString(),
+        settledAt: null
+      });
+      return {
+        settled: true,
+        allowed: true,
+        repairLedgerId,
+        periodStart,
+        reservedTokens: input.repairReserveTokens,
+        reservedCostInr: input.repairReserveCostInr
+      };
     },
     async getUsagePeriod(teamId, periodStart = getUtcMonthPeriodStart()) {
       const p = periods.get(`${teamId}:${periodStart}`);
