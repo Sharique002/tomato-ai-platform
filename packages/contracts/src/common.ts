@@ -41,6 +41,8 @@ export type RoutingPolicy = z.infer<typeof RoutingPolicySchema>;
 export const TeamPolicySchema = z.object({
   name: z.string().min(1).max(128),
   rpmLimit: z.number().int().positive().max(100_000),
+  keyRpmLimit: z.number().int().positive().max(100_000).optional(),
+  tokenBudget: z.number().int().nonnegative().optional(),
   budgetInr: z.string().regex(/^\d+(\.\d{1,4})?$/),
   blockedTopics: z.array(z.string().min(1).max(64)),
   routingPolicy: RoutingPolicySchema,
@@ -58,6 +60,7 @@ export type TenantContext = z.infer<typeof TenantContextSchema>;
 
 export const EvalTeamRequestSchema = z.object({
   rpm: z.number().int().positive().max(100_000).optional(),
+  token_budget: z.number().int().nonnegative().optional(),
   budget_inr: z
     .number()
     .finite()

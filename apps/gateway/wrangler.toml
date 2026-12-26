@@ -13,21 +13,19 @@ PROVIDER_TIMEOUT_MS = "30000"
 RETRY_MAX_ATTEMPTS = "2"
 CIRCUIT_BREAKER_THRESHOLD = "3"
 CIRCUIT_BREAKER_COOLDOWN_MS = "30000"
+# Set ENFORCE_INR_BUDGET = "true" together with verified PROVIDER_COST_PROFILES_JSON and USD_TO_INR_RATE.
+# No vendor prices are hardcoded or invented here.
+ENFORCE_INR_BUDGET = "false"
 
-# Production Neon PostgreSQL via Cloudflare Hyperdrive (use Neon's UNPOOLED connection string
-# when running `wrangler hyperdrive create`, and never commit localConnectionString credentials):
+# Production Neon PostgreSQL via Cloudflare Hyperdrive (use Neon's UNPOOLED connection string):
 # [[hyperdrive]]
 # binding = "HYPERDRIVE"
 # id = "<REPLACE_WITH_CLOUDFLARE_HYPERDRIVE_ID>"
 #
-# For local `wrangler dev`, set this untracked env var in `.dev.vars` or your shell:
-# CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=postgresql://tomato_app:<PASSWORD>@127.0.0.1:55432/tomato_ai
-#
-# Configure provider secrets via `wrangler secret put` (production) or local `.dev.vars`:
+# Secrets via `wrangler secret put` or untracked local `.dev.vars`:
 # - GROQ_API_KEY
 # - CLOUDFLARE_ACCOUNT_ID
 # - CLOUDFLARE_API_TOKEN
-#
-# Optional future Workers AI direct binding:
-# [ai]
-# binding = "AI"
+# - CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE
+# - PROVIDER_COST_PROFILES_JSON (optional JSON array matching ProviderCostProfileSchema)
+# - USD_TO_INR_RATE (optional positive decimal conversion rate)

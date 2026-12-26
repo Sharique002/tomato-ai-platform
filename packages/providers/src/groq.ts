@@ -248,7 +248,8 @@ export function createGroqAdapter(
         provider: "groq",
         response: res,
         abortHandle,
-        secrets
+        secrets,
+        onComplete: context.onStreamComplete
       });
 
       return {

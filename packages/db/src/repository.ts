@@ -2,6 +2,7 @@ import {
   ProviderIdSchema,
   RoutingPolicySchema,
   type ProviderId,
+  type ProviderMeteringMetadata,
   type RoutingPolicy
 } from "@tomato-ai/contracts";
 import { createPgClientRunner, withTenantTransaction, type DbRunner } from "./client";
@@ -17,12 +18,21 @@ import {
   DEFAULT_TEAM_PROVIDER,
   DEFAULT_TEAM_ROUTING_POLICY,
   DEFAULT_TEAM_RPM_LIMIT,
+  DEFAULT_TEAM_TOKEN_BUDGET,
+  getUtcMinuteWindow,
+  getUtcMonthPeriodStart,
   type ApiKeyMetadataRecord,
   type AuthLookupResult,
+  type BudgetReservationInput,
+  type BudgetReservationResult,
   type ProvisionTeamInput,
   type ProvisionTeamResult,
+  type RpmCheckResult,
   type TeamRecord,
-  type TeamRepository
+  type TeamRepository,
+  type TeamUsagePeriodRecord,
+  type UsageLedgerRecord,
+  type UsageSettlementInput
 } from "./types";
 
 interface AuthRow extends Record<string, unknown> {
@@ -32,8 +42,10 @@ interface AuthRow extends Record<string, unknown> {
   key_prefix: string;
   active: boolean;
   revoked_at: Date | string | null;
+  key_rpm_limit: number;
   team_name: string;
   rpm_limit: number;
+  token_budget: string | number;
   budget_inr: string;
   blocked_topics: string[];
   routing_policy: string;
@@ -45,6 +57,8 @@ interface ProvisionRow extends Record<string, unknown> {
   api_key_id: string;
   team_name: string;
   rpm_limit: number;
+  key_rpm_limit: number;
+  token_budget: string | number;
   budget_inr: string;
   blocked_topics: string[];
   routing_policy: string;
@@ -56,6 +70,7 @@ interface TeamRow extends Record<string, unknown> {
   id: string;
   name: string;
   rpm_limit: number;
+  token_budget: string | number;
   budget_inr: string;
   blocked_topics: string[];
   routing_policy: string;
@@ -68,14 +83,58 @@ interface ApiKeyRow extends Record<string, unknown> {
   id: string;
   team_id: string;
   key_prefix: string;
+  rpm_limit: number;
   active: boolean;
   created_at: Date | string;
   last_used_at: Date | string | null;
   revoked_at: Date | string | null;
 }
 
+interface UsagePeriodRow extends Record<string, unknown> {
+  team_id: string;
+  period_start: Date | string;
+  tokens_used: string | number;
+  tokens_reserved: string | number;
+  spend_inr: string;
+  spend_reserved_inr: string;
+}
+
+interface LedgerRow extends Record<string, unknown> {
+  id: string;
+  request_id: string;
+  team_id: string;
+  api_key_id: string;
+  period_start: Date | string;
+  provider: string | null;
+  model: string | null;
+  stream: boolean;
+  status: UsageLedgerRecord["status"];
+  reserved_tokens: string | number;
+  reserved_cost_inr: string;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  total_tokens: number | null;
+  estimated_cost_inr: string | null;
+  cost_is_estimate: boolean;
+  pricing_source: string | null;
+  pricing_effective_date: string | null;
+  exchange_rate_usd_to_inr: string | null;
+  provider_metering: ProviderMeteringMetadata | null;
+  usage_available: boolean;
+  error_code: string | null;
+  created_at: Date | string;
+  settled_at: Date | string | null;
+}
+
 function toIsoString(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+function toDateString(value: Date | string): string {
+  if (value instanceof Date) {
+    return value.toISOString().slice(0, 10);
+  }
+  return String(value).slice(0, 10);
 }
 
 function normalizeBudgetInr(input: number | string | undefined): string {
@@ -113,6 +172,8 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
       const teamName =
         input.name?.trim() || `eval-team-${crypto.randomUUID().slice(0, 8)}`;
       const rpmLimit = input.rpmLimit ?? DEFAULT_TEAM_RPM_LIMIT;
+      const keyRpmLimit = input.keyRpmLimit ?? rpmLimit;
+      const tokenBudget = input.tokenBudget ?? DEFAULT_TEAM_TOKEN_BUDGET;
       const budgetInr = normalizeBudgetInr(input.budgetInr);
       const blockedTopics = (input.blockedTopics ?? []).map((t) => t.trim()).filter(Boolean);
       const routingPolicy = input.routingPolicy ?? DEFAULT_TEAM_ROUTING_POLICY;
@@ -120,7 +181,7 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
 
       const result = await run(async (client) => {
         return client.query<ProvisionRow>(
-          `SELECT * FROM app_provision_team_with_key($1, $2, $3::numeric(14,4), $4::text[], $5, $6, $7, $8)`,
+          `SELECT * FROM app_provision_team_with_key($1, $2, $3::numeric(14,4), $4::text[], $5, $6, $7, $8, $9::bigint, $10::integer)`,
           [
             teamName,
             rpmLimit,
@@ -129,7 +190,9 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
             routingPolicy,
             defaultProvider,
             keyHash,
-            keyPrefix
+            keyPrefix,
+            tokenBudget,
+            keyRpmLimit
           ]
         );
       });
@@ -147,6 +210,8 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
         policy: {
           name: row.team_name,
           rpmLimit: Number(row.rpm_limit),
+          keyRpmLimit: Number(row.key_rpm_limit),
+          tokenBudget: Number(row.token_budget),
           budgetInr: String(row.budget_inr),
           blockedTopics: [...(row.blocked_topics ?? [])],
           routingPolicy: parseRoutingPolicy(row.routing_policy),
@@ -172,23 +237,25 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
       if (!row) {
         return { status: "invalid" };
       }
-
       if (!timingSafeEqualHex(row.key_hash, keyHash)) {
         return { status: "invalid" };
       }
-
       if (!row.active || row.revoked_at !== null) {
         return { status: "revoked" };
       }
 
+      const keyRpmLimit = Number(row.key_rpm_limit);
       return {
         status: "authenticated",
         teamId: row.team_id,
         apiKeyId: row.api_key_id,
         keyPrefix: row.key_prefix,
+        keyRpmLimit,
         policy: {
           name: row.team_name,
           rpmLimit: Number(row.rpm_limit),
+          keyRpmLimit,
+          tokenBudget: Number(row.token_budget),
           budgetInr: String(row.budget_inr),
           blockedTopics: [...(row.blocked_topics ?? [])],
           routingPolicy: parseRoutingPolicy(row.routing_policy),
@@ -201,19 +268,18 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
       return run(async (client) => {
         return withTenantTransaction(client, teamId, async (tx) => {
           const result = await tx.query<TeamRow>(
-            `SELECT id, name, rpm_limit, budget_inr, blocked_topics, routing_policy, default_provider, created_at, updated_at
+            `SELECT id, name, rpm_limit, token_budget, budget_inr, blocked_topics, routing_policy, default_provider, created_at, updated_at
              FROM teams
              WHERE id = $1`,
             [teamId]
           );
           const row = result.rows[0];
-          if (!row) {
-            return null;
-          }
+          if (!row) return null;
           return {
             id: row.id,
             name: row.name,
             rpmLimit: Number(row.rpm_limit),
+            tokenBudget: Number(row.token_budget),
             budgetInr: String(row.budget_inr),
             blockedTopics: [...(row.blocked_topics ?? [])],
             routingPolicy: parseRoutingPolicy(row.routing_policy),
@@ -229,7 +295,7 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
       return run(async (client) => {
         return withTenantTransaction(client, teamId, async (tx) => {
           const result = await tx.query<ApiKeyRow>(
-            `SELECT id, team_id, key_prefix, active, created_at, last_used_at, revoked_at
+            `SELECT id, team_id, key_prefix, rpm_limit, active, created_at, last_used_at, revoked_at
              FROM api_keys
              WHERE team_id = $1
              ORDER BY created_at DESC`,
@@ -239,6 +305,7 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
             id: row.id,
             teamId: row.team_id,
             keyPrefix: row.key_prefix,
+            rpmLimit: Number(row.rpm_limit),
             active: row.active,
             createdAt: toIsoString(row.created_at),
             lastUsedAt: row.last_used_at ? toIsoString(row.last_used_at) : null,
@@ -258,6 +325,347 @@ export function createTeamRepository(run: DbRunner): TeamRepository {
             [apiKeyId]
           );
           return (result.rowCount ?? 0) > 0;
+        });
+      });
+    },
+
+    async consumeApiKeyRpm(
+      teamId: string,
+      apiKeyId: string,
+      rpmLimit: number,
+      nowMs = Date.now()
+    ): Promise<RpmCheckResult> {
+      const { windowStartIso, resetEpochSeconds, retryAfterSeconds } =
+        getUtcMinuteWindow(nowMs);
+
+      return run(async (client) => {
+        return withTenantTransaction(client, teamId, async (tx) => {
+          const res = await tx.query<{ request_count: number }>(
+            `INSERT INTO api_key_rate_windows (team_id, api_key_id, window_start, request_count, updated_at)
+             VALUES ($1, $2, $3::timestamptz, 1, NOW())
+             ON CONFLICT (api_key_id, window_start)
+             DO UPDATE SET
+               request_count = api_key_rate_windows.request_count + 1,
+               updated_at = NOW()
+               WHERE api_key_rate_windows.request_count < $4
+             RETURNING request_count`,
+            [teamId, apiKeyId, windowStartIso, rpmLimit]
+          );
+
+          const row = res.rows[0];
+          if (!row) {
+            return {
+              allowed: false,
+              limit: rpmLimit,
+              remaining: 0,
+              resetEpochSeconds,
+              retryAfterSeconds
+            };
+          }
+
+          return {
+            allowed: true,
+            limit: rpmLimit,
+            remaining: Math.max(0, rpmLimit - Number(row.request_count)),
+            resetEpochSeconds,
+            retryAfterSeconds
+          };
+        });
+      });
+    },
+
+    async reserveTeamBudget(
+      input: BudgetReservationInput
+    ): Promise<BudgetReservationResult> {
+      const periodStart = getUtcMonthPeriodStart(input.nowMs);
+
+      return run(async (client) => {
+        return withTenantTransaction(client, input.teamId, async (tx) => {
+          // Lock team row to serialize concurrent reservations for this tenant safely.
+          const teamRes = await tx.query<{
+            token_budget: string | number;
+            budget_inr: string;
+          }>(
+            `SELECT token_budget, budget_inr FROM teams WHERE id = $1 FOR UPDATE`,
+            [input.teamId]
+          );
+          const teamRow = teamRes.rows[0];
+          if (!teamRow) {
+            throw new Error("Authenticated team not found for budget reservation.");
+          }
+
+          await tx.query(
+            `INSERT INTO team_usage_periods (team_id, period_start)
+             VALUES ($1, $2::date)
+             ON CONFLICT (team_id, period_start) DO NOTHING`,
+            [input.teamId, periodStart]
+          );
+
+          const checkRes = await tx.query<{
+            token_ok: boolean;
+            spend_ok: boolean;
+            tokens_used: string | number;
+            tokens_reserved: string | number;
+            spend_inr: string;
+            spend_reserved_inr: string;
+          }>(
+            `SELECT
+               (p.tokens_used + p.tokens_reserved + $3::bigint) <= $4::bigint AS token_ok,
+               (p.spend_inr + p.spend_reserved_inr + $5::numeric(14,6)) <= $6::numeric(14,4) AS spend_ok,
+               p.tokens_used,
+               p.tokens_reserved,
+               p.spend_inr,
+               p.spend_reserved_inr
+             FROM team_usage_periods AS p
+             WHERE p.team_id = $1 AND p.period_start = $2::date
+             FOR UPDATE`,
+            [
+              input.teamId,
+              periodStart,
+              input.reserveTokens,
+              teamRow.token_budget,
+              input.reserveCostInr,
+              teamRow.budget_inr
+            ]
+          );
+
+          const state = checkRes.rows[0];
+          if (!state) {
+            throw new Error("Usage period row could not be locked.");
+          }
+
+          if (!state.token_ok) {
+            return {
+              allowed: false,
+              reason: "team_token_budget_exceeded",
+              periodStart,
+              limit: String(teamRow.token_budget),
+              used: String(state.tokens_used),
+              reserved: String(state.tokens_reserved)
+            };
+          }
+
+          if (input.enforceInr && !state.spend_ok) {
+            return {
+              allowed: false,
+              reason: "team_spend_budget_exceeded",
+              periodStart,
+              limit: String(teamRow.budget_inr),
+              used: String(state.spend_inr),
+              reserved: String(state.spend_reserved_inr)
+            };
+          }
+
+          await tx.query(
+            `UPDATE team_usage_periods
+                SET tokens_reserved = tokens_reserved + $3::bigint,
+                    spend_reserved_inr = spend_reserved_inr + $4::numeric(14,6),
+                    updated_at = NOW()
+              WHERE team_id = $1 AND period_start = $2::date`,
+            [input.teamId, periodStart, input.reserveTokens, input.reserveCostInr]
+          );
+
+          const ledgerRes = await tx.query<{ id: string }>(
+            `INSERT INTO usage_ledger (
+               request_id,
+               team_id,
+               api_key_id,
+               period_start,
+               stream,
+               status,
+               reserved_tokens,
+               reserved_cost_inr,
+               cost_is_estimate,
+               pricing_source,
+               pricing_effective_date,
+               exchange_rate_usd_to_inr
+             )
+             VALUES ($1, $2, $3, $4::date, $5, 'reserved', $6::bigint, $7::numeric(14,6), TRUE, $8, $9, $10::numeric(12,4))
+             RETURNING id`,
+            [
+              input.requestId,
+              input.teamId,
+              input.apiKeyId,
+              periodStart,
+              input.stream,
+              input.reserveTokens,
+              input.reserveCostInr,
+              input.pricingSource ?? null,
+              input.pricingEffectiveDate ?? null,
+              input.exchangeRateUsdToInr ?? null
+            ]
+          );
+
+          const ledgerRow = ledgerRes.rows[0];
+          if (!ledgerRow) {
+            throw new Error("Failed to insert usage ledger reservation.");
+          }
+
+          return {
+            allowed: true,
+            ledgerId: ledgerRow.id,
+            periodStart,
+            reservedTokens: input.reserveTokens,
+            reservedCostInr: input.reserveCostInr
+          };
+        });
+      });
+    },
+
+    async settleUsage(input: UsageSettlementInput): Promise<boolean> {
+      return run(async (client) => {
+        return withTenantTransaction(client, input.teamId, async (tx) => {
+          const ledgerRes = await tx.query<{
+            status: string;
+            period_start: Date | string;
+            reserved_tokens: string | number;
+            reserved_cost_inr: string;
+          }>(
+            `SELECT status, period_start, reserved_tokens, reserved_cost_inr
+             FROM usage_ledger
+             WHERE id = $1
+             FOR UPDATE`,
+            [input.ledgerId]
+          );
+          const ledger = ledgerRes.rows[0];
+          if (!ledger || ledger.status !== "reserved") {
+            return false;
+          }
+
+          const periodStart = toDateString(ledger.period_start);
+          const hasUsage =
+            input.outcome === "completed" &&
+            input.totalTokens !== undefined &&
+            input.inputTokens !== undefined &&
+            input.outputTokens !== undefined;
+          const actualTokens = hasUsage ? input.totalTokens! : 0;
+          const actualCostInr =
+            hasUsage && input.estimatedCostInr !== undefined
+              ? input.estimatedCostInr
+              : "0.000000";
+
+          await tx.query(
+            `UPDATE team_usage_periods
+                SET tokens_reserved = GREATEST(0, tokens_reserved - $3::bigint),
+                    spend_reserved_inr = GREATEST(0, spend_reserved_inr - $4::numeric(14,6)),
+                    tokens_used = tokens_used + $5::bigint,
+                    spend_inr = spend_inr + $6::numeric(14,6),
+                    updated_at = NOW()
+              WHERE team_id = $1 AND period_start = $2::date`,
+            [
+              input.teamId,
+              periodStart,
+              ledger.reserved_tokens,
+              ledger.reserved_cost_inr,
+              actualTokens,
+              actualCostInr
+            ]
+          );
+
+          await tx.query(
+            `UPDATE usage_ledger
+                SET status = $2,
+                    provider = $3,
+                    model = $4,
+                    input_tokens = $5,
+                    output_tokens = $6,
+                    total_tokens = $7,
+                    estimated_cost_inr = $8::numeric(14,6),
+                    pricing_source = COALESCE($9, pricing_source),
+                    pricing_effective_date = COALESCE($10, pricing_effective_date),
+                    exchange_rate_usd_to_inr = COALESCE($11::numeric(12,4), exchange_rate_usd_to_inr),
+                    provider_metering = $12::jsonb,
+                    usage_available = $13,
+                    error_code = $14,
+                    settled_at = NOW()
+              WHERE id = $1`,
+            [
+              input.ledgerId,
+              hasUsage ? "completed" : input.outcome === "completed" ? "completed_usage_unavailable" : input.outcome,
+              input.provider ?? null,
+              input.model ?? null,
+              hasUsage ? input.inputTokens! : null,
+              hasUsage ? input.outputTokens! : null,
+              hasUsage ? input.totalTokens! : null,
+              hasUsage && input.estimatedCostInr !== undefined ? input.estimatedCostInr : null,
+              input.pricingSource ?? null,
+              input.pricingEffectiveDate ?? null,
+              input.exchangeRateUsdToInr ?? null,
+              input.providerMetering ? JSON.stringify(input.providerMetering) : null,
+              hasUsage,
+              input.errorCode ?? null
+            ]
+          );
+
+          return true;
+        });
+      });
+    },
+
+    async getUsagePeriod(
+      teamId: string,
+      periodStart = getUtcMonthPeriodStart()
+    ): Promise<TeamUsagePeriodRecord | null> {
+      return run(async (client) => {
+        return withTenantTransaction(client, teamId, async (tx) => {
+          const res = await tx.query<UsagePeriodRow>(
+            `SELECT team_id, period_start, tokens_used, tokens_reserved, spend_inr, spend_reserved_inr
+             FROM team_usage_periods
+             WHERE team_id = $1 AND period_start = $2::date`,
+            [teamId, periodStart]
+          );
+          const row = res.rows[0];
+          if (!row) return null;
+          return {
+            teamId: row.team_id,
+            periodStart: toDateString(row.period_start),
+            tokensUsed: Number(row.tokens_used),
+            tokensReserved: Number(row.tokens_reserved),
+            spendInr: String(row.spend_inr),
+            spendReservedInr: String(row.spend_reserved_inr)
+          };
+        });
+      });
+    },
+
+    async listUsageLedger(teamId: string): Promise<UsageLedgerRecord[]> {
+      return run(async (client) => {
+        return withTenantTransaction(client, teamId, async (tx) => {
+          const res = await tx.query<LedgerRow>(
+            `SELECT * FROM usage_ledger
+             WHERE team_id = $1
+             ORDER BY created_at DESC`,
+            [teamId]
+          );
+          return res.rows.map((row) => ({
+            id: row.id,
+            requestId: row.request_id,
+            teamId: row.team_id,
+            apiKeyId: row.api_key_id,
+            periodStart: toDateString(row.period_start),
+            provider: row.provider ? parseProviderId(row.provider) : null,
+            model: row.model,
+            stream: row.stream,
+            status: row.status,
+            reservedTokens: Number(row.reserved_tokens),
+            reservedCostInr: String(row.reserved_cost_inr),
+            inputTokens: row.input_tokens === null ? null : Number(row.input_tokens),
+            outputTokens: row.output_tokens === null ? null : Number(row.output_tokens),
+            totalTokens: row.total_tokens === null ? null : Number(row.total_tokens),
+            estimatedCostInr: row.estimated_cost_inr === null ? null : String(row.estimated_cost_inr),
+            costIsEstimate: row.cost_is_estimate,
+            pricingSource: row.pricing_source,
+            pricingEffectiveDate: row.pricing_effective_date,
+            exchangeRateUsdToInr:
+              row.exchange_rate_usd_to_inr === null
+                ? null
+                : String(row.exchange_rate_usd_to_inr),
+            providerMetering: row.provider_metering,
+            usageAvailable: row.usage_available,
+            errorCode: row.error_code,
+            createdAt: toIsoString(row.created_at),
+            settledAt: row.settled_at ? toIsoString(row.settled_at) : null
+          }));
         });
       });
     }

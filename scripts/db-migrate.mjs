@@ -5,7 +5,10 @@ import pg from "pg";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const migrationDir = path.resolve(__dirname, "../packages/db/migrations");
-const migrationFiles = ["0001_teams_and_api_keys.sql"];
+const migrationFiles = [
+  "0001_teams_and_api_keys.sql",
+  "0002_budgets_usage_and_rate_limits.sql"
+];
 
 const connectionString =
   process.env.MIGRATION_DATABASE_URL || process.env.DATABASE_URL;

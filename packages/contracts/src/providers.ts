@@ -49,6 +49,20 @@ export type ProviderMeteringMetadata = z.infer<
   typeof ProviderMeteringMetadataSchema
 >;
 
+/**
+ * Validated provider/model rate-card entry (separate from actual vendor invoicing).
+ * Every rate must include its source and effective/last-verified date.
+ */
+export const ProviderCostProfileSchema = z.object({
+  provider: ProviderIdSchema,
+  model: z.string().min(1),
+  inputCostPerMillionUsd: z.number().finite().nonnegative(),
+  outputCostPerMillionUsd: z.number().finite().nonnegative(),
+  source: z.string().min(1),
+  lastVerified: z.string().min(1)
+});
+export type ProviderCostProfileContract = z.infer<typeof ProviderCostProfileSchema>;
+
 export const EvalProvidersResponseSchema = z.object({
   providers: z.array(ProviderIdSchema)
 });

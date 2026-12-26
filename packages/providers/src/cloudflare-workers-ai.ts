@@ -283,7 +283,8 @@ export function createCloudflareWorkersAiAdapter(
         provider: "cloudflare-workers-ai",
         response: res,
         abortHandle,
-        secrets
+        secrets,
+        onComplete: context.onStreamComplete
       });
 
       return {

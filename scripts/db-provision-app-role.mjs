@@ -41,19 +41,43 @@ try {
     console.log(`CREATED ROLE: ${appRole}`);
   }
 
-  // Minimal least-privilege grants
   await client.query(`GRANT USAGE ON SCHEMA public TO ${ident}`);
   await client.query(`REVOKE ALL ON TABLE schema_migrations FROM ${ident}`);
   await client.query(`REVOKE ALL ON TABLE teams FROM ${ident}`);
   await client.query(`REVOKE ALL ON TABLE api_keys FROM ${ident}`);
   await client.query(`GRANT SELECT, UPDATE ON TABLE teams TO ${ident}`);
   await client.query(`GRANT SELECT, UPDATE ON TABLE api_keys TO ${ident}`);
+
+  // M3 tenant-owned usage, rate-limit, and ledger tables (RLS-forced)
+  for (const tbl of [
+    "api_key_rate_windows",
+    "team_usage_periods",
+    "usage_ledger"
+  ]) {
+    const reg = await client.query("SELECT to_regclass($1) AS r", [`public.${tbl}`]);
+    if (reg.rows[0]?.r) {
+      await client.query(`REVOKE ALL ON TABLE ${tbl} FROM ${ident}`);
+      await client.query(`GRANT SELECT, INSERT, UPDATE ON TABLE ${tbl} TO ${ident}`);
+    }
+  }
+
   await client.query(
     `GRANT EXECUTE ON FUNCTION app_authenticate_api_key(TEXT) TO ${ident}`
   );
-  await client.query(
-    `GRANT EXECUTE ON FUNCTION app_provision_team_with_key(TEXT, INTEGER, NUMERIC, TEXT[], TEXT, TEXT, TEXT, TEXT) TO ${ident}`
+  const has10Arg = await client.query(
+    `SELECT 1 FROM pg_proc p
+     JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = 'public' AND p.proname = 'app_provision_team_with_key' AND p.pronargs = 10`
   );
+  if (has10Arg.rowCount && has10Arg.rowCount > 0) {
+    await client.query(
+      `GRANT EXECUTE ON FUNCTION app_provision_team_with_key(TEXT, INTEGER, NUMERIC, TEXT[], TEXT, TEXT, TEXT, TEXT, BIGINT, INTEGER) TO ${ident}`
+    );
+  } else {
+    await client.query(
+      `GRANT EXECUTE ON FUNCTION app_provision_team_with_key(TEXT, INTEGER, NUMERIC, TEXT[], TEXT, TEXT, TEXT, TEXT) TO ${ident}`
+    );
+  }
 
   const verifyRes = await client.query(
     "SELECT rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolbypassrls FROM pg_roles WHERE rolname = $1",

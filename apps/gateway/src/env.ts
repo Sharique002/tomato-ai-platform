@@ -22,6 +22,9 @@ export interface GatewayBindings {
   RETRY_MAX_ATTEMPTS?: string;
   CIRCUIT_BREAKER_THRESHOLD?: string;
   CIRCUIT_BREAKER_COOLDOWN_MS?: string;
+  PROVIDER_COST_PROFILES_JSON?: string;
+  USD_TO_INR_RATE?: string;
+  ENFORCE_INR_BUDGET?: string;
   AI?: WorkersAiBinding;
 }
 

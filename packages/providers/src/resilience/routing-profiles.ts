@@ -1,4 +1,6 @@
+import { z } from "zod";
 import {
+  ProviderCostProfileSchema,
   SUPPORTED_PROVIDER_IDS,
   resolveMaxCompletionTokens,
   type ChatCompletionRequest,
@@ -343,5 +345,73 @@ export function rankPolicyCandidates(params: {
     reason: "weighted_balanced_score",
     costEstimateUsed: allHaveCost,
     latencyEstimateUsed: allHaveLatency
+  };
+}
+
+
+export const CostProfilesArraySchema = z.array(ProviderCostProfileSchema);
+
+export function parseCostProfilesJson(
+  rawJson: string | undefined
+):
+  | { readonly profiles: ProviderCostProfile[] }
+  | { readonly error: string } {
+  if (!rawJson || !rawJson.trim()) {
+    return { profiles: [] };
+  }
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawJson);
+  } catch {
+    return { error: "PROVIDER_COST_PROFILES_JSON must be valid JSON." };
+  }
+  const validated = CostProfilesArraySchema.safeParse(parsedJson);
+  if (!validated.success) {
+    return {
+      error: `PROVIDER_COST_PROFILES_JSON failed validation: ${validated.error.issues[0]?.message ?? "invalid schema"}.`
+    };
+  }
+  return { profiles: validated.data };
+}
+
+export function parseUsdToInrRate(
+  rawRate: string | undefined
+): { readonly rate: number | undefined } | { readonly error: string } {
+  if (!rawRate || !rawRate.trim()) {
+    return { rate: undefined };
+  }
+  const parsed = Number(rawRate.trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return { error: "USD_TO_INR_RATE must be a positive finite number." };
+  }
+  return { rate: parsed };
+}
+
+export interface EstimatedCostInrResult {
+  readonly costUsd: number;
+  readonly costInr: string;
+  readonly pricingSource: string;
+  readonly pricingEffectiveDate: string;
+  readonly exchangeRateUsdToInr: string;
+}
+
+export function calculateEstimatedCostInr(params: {
+  inputTokens: number;
+  outputTokens: number;
+  profile: ProviderCostProfile;
+  usdToInrRate: number;
+}): EstimatedCostInrResult {
+  const { inputTokens, outputTokens, profile, usdToInrRate } = params;
+  const costUsd =
+    (Math.max(0, inputTokens) * profile.inputCostPerMillionUsd +
+      Math.max(0, outputTokens) * profile.outputCostPerMillionUsd) /
+    1_000_000;
+  const costInr = (costUsd * usdToInrRate).toFixed(6);
+  return {
+    costUsd,
+    costInr,
+    pricingSource: profile.source,
+    pricingEffectiveDate: profile.lastVerified,
+    exchangeRateUsdToInr: usdToInrRate.toFixed(4)
   };
 }

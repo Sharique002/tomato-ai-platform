@@ -1,18 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   OpenAiErrorEnvelopeSchema,
-  type ProviderId,
-  type RoutingPolicy
 } from "@tomato-ai/contracts";
-import {
-  extractApiKeyPrefix,
-  generateApiKey,
-  hashApiKey,
-  type ProvisionTeamInput,
-  type TeamRepository
-} from "@tomato-ai/db";
 import { ProviderCircuitBreaker, ProviderLatencyTracker } from "@tomato-ai/providers";
 import { createApp } from "../src/app";
+import { createInMemoryTeamRepo as createTestRepo } from "./in-memory-repo";
 
 const TEST_ENV = {
   ENVIRONMENT: "test",
@@ -22,59 +14,6 @@ const TEST_ENV = {
   CLOUDFLARE_API_TOKEN: "cf_mock_m2_token_123456",
   RETRY_MAX_ATTEMPTS: "2"
 };
-
-function createTestRepo(): TeamRepository {
-  const rows = new Map<
-    string,
-    {
-      teamId: string;
-      apiKeyId: string;
-      keyPrefix: string;
-      policy: {
-        name: string;
-        rpmLimit: number;
-        budgetInr: string;
-        blockedTopics: string[];
-        routingPolicy: RoutingPolicy;
-        defaultProvider: ProviderId;
-      };
-    }
-  >();
-
-  return {
-    async provisionTeam(input: ProvisionTeamInput = {}) {
-      const apiKey = generateApiKey();
-      const keyHash = await hashApiKey(apiKey);
-      const teamId = crypto.randomUUID();
-      const apiKeyId = crypto.randomUUID();
-      const keyPrefix = extractApiKeyPrefix(apiKey);
-      const policy = {
-        name: input.name ?? "m2-team",
-        rpmLimit: input.rpmLimit ?? 60,
-        budgetInr: "500.0000",
-        blockedTopics: [],
-        routingPolicy: input.routingPolicy ?? "balanced",
-        defaultProvider: input.defaultProvider ?? "groq"
-      };
-      rows.set(keyHash, { teamId, apiKeyId, keyPrefix, policy });
-      return { teamId, apiKeyId, keyPrefix, apiKey, policy, createdAt: new Date().toISOString() };
-    },
-    async authenticateApiKeyHash(keyHash) {
-      const entry = rows.get(keyHash);
-      if (!entry) return { status: "invalid" };
-      return { status: "authenticated", ...entry };
-    },
-    async getTeamById() {
-      return null;
-    },
-    async listApiKeysForTeam() {
-      return [];
-    },
-    async revokeApiKey() {
-      return false;
-    }
-  };
-}
 
 function okResponse(model: string) {
   return new Response(

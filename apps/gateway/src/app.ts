@@ -10,6 +10,7 @@ import {
   SUPPORTED_PROVIDER_IDS,
   createOpenAiError,
   type HealthResponse,
+  type ProviderId,
   type TenantContext
 } from "@tomato-ai/contracts";
 import {
@@ -28,14 +29,20 @@ import {
   ProviderCircuitBreaker,
   ProviderLatencyTracker,
   ProviderRegistry,
+  calculateEstimatedCostInr,
   createCloudflareWorkersAiAdapter,
   createGroqAdapter,
+  estimateRequestTokens,
   executeChatWithResilience,
   executeStreamWithResilience,
   parseChaosHeader,
+  parseCostProfilesJson,
+  parseUsdToInrRate,
+  type ProviderCostProfile,
   type RetryPolicyConfig,
   type RoutingEngineConfig,
-  type SleepFn
+  type SleepFn,
+  type SseStreamFinalReport
 } from "@tomato-ai/providers";
 import {
   isEvalEndpointsEnabled,
@@ -69,12 +76,13 @@ export const IMPLEMENTED_CAPABILITIES = [
   "automatic-provider-fallback",
   "bounded-retries-and-backoff",
   "provider-circuit-breaker",
-  "chaos-failure-injection"
+  "chaos-failure-injection",
+  "per-key-rpm-rate-limiting",
+  "team-token-budget-reservations",
+  "inr-budget-accounting"
 ] as const;
 
 export const NOT_IMPLEMENTED_CAPABILITIES = [
-  "team-budgets-and-token-limits",
-  "rpm-rate-limiting",
   "semantic-cache-pgvector",
   "pii-redaction-and-guardrails",
   "prompt-registry-and-evaluations",
@@ -94,6 +102,9 @@ export interface CreateAppOptions {
   retryPolicy?: Partial<RetryPolicyConfig>;
   sleep?: SleepFn;
   random?: () => number;
+  usdToInrRate?: number;
+  enforceInrBudget?: boolean;
+  clock?: () => number;
 }
 
 export function createDefaultProviderRegistry(
@@ -152,10 +163,18 @@ function asHttpStatus(status: number): ContentfulStatusCode {
   return 502;
 }
 
+function findCostProfile(
+  profiles: readonly ProviderCostProfile[],
+  provider: ProviderId,
+  model: string
+): ProviderCostProfile | undefined {
+  return profiles.find((p) => p.provider === provider && p.model === model);
+}
+
 export function createApp(options: CreateAppOptions = {}) {
   const app = new Hono<GatewayHonoEnv>();
+  const clock = options.clock ?? Date.now;
 
-  // Isolate-local defaults (one instance per createApp(), isolating tests cleanly).
   let defaultCircuitBreaker = options.circuitBreaker;
   const defaultLatencyTracker = options.latencyTracker ?? new ProviderLatencyTracker();
 
@@ -163,7 +182,8 @@ export function createApp(options: CreateAppOptions = {}) {
     if (!defaultCircuitBreaker) {
       defaultCircuitBreaker = new ProviderCircuitBreaker({
         failureThreshold: resolveBoundedInt(env.CIRCUIT_BREAKER_THRESHOLD, 3, 1, 20),
-        cooldownMs: resolveBoundedInt(env.CIRCUIT_BREAKER_COOLDOWN_MS, 30_000, 100, 300_000)
+        cooldownMs: resolveBoundedInt(env.CIRCUIT_BREAKER_COOLDOWN_MS, 30_000, 100, 300_000),
+        clock
       });
     }
     return defaultCircuitBreaker;
@@ -193,7 +213,7 @@ export function createApp(options: CreateAppOptions = {}) {
     return c.json({
       service: "tomato-ai-gateway",
       version,
-      status: "phase_03_routing_and_resilience",
+      status: "phase_04_budgets_usage_and_rate_limits",
       databaseConfigured: Boolean(
         options.teamRepository || resolveDatabaseConnectionString(env)
       ),
@@ -211,7 +231,7 @@ export function createApp(options: CreateAppOptions = {}) {
       endpoints: {
         health: "GET /health (public)",
         chatCompletions:
-          "POST /v1/chat/completions (Bearer API key required; M2 routing, fallback, retries, breaker, chaos)",
+          "POST /v1/chat/completions (auth, M2 routing/resilience, M3 RPM/token/INR enforcement)",
         models: "GET /v1/models (501 not implemented)",
         embeddings: "POST /v1/embeddings (501 not implemented)",
         evalProviders: "GET /api/eval/providers (requires ENABLE_EVAL_ENDPOINTS=true)",
@@ -227,7 +247,7 @@ export function createApp(options: CreateAppOptions = {}) {
       service: "tomato-ai-gateway",
       version: env.SERVICE_VERSION ?? DEFAULT_SERVICE_VERSION,
       environment: resolveGatewayEnvironment(env.ENVIRONMENT),
-      timestamp: new Date().toISOString(),
+      timestamp: new Date(clock()).toISOString(),
       capabilities: {
         implemented: [...IMPLEMENTED_CAPABILITIES],
         notImplemented: [...NOT_IMPLEMENTED_CAPABILITIES]
@@ -318,6 +338,8 @@ export function createApp(options: CreateAppOptions = {}) {
     try {
       const provisioned = await repo.provisionTeam({
         rpmLimit: parsed.data.rpm,
+        keyRpmLimit: parsed.data.rpm,
+        tokenBudget: parsed.data.token_budget,
         budgetInr: parsed.data.budget_inr,
         blockedTopics: parsed.data.blocked_topics
       });
@@ -351,8 +373,8 @@ export function createApp(options: CreateAppOptions = {}) {
   app.post("/v1/chat/completions", async (c) => {
     const env = c.env ?? {};
     const requestId = c.get("requestId");
+    const nowMs = clock();
 
-    // 1. Authenticate Bearer API key before processing protected payloads.
     const bearer = extractBearerToken(c.req.header("authorization"));
     if (bearer.status === "missing") {
       return c.json(
@@ -433,7 +455,6 @@ export function createApp(options: CreateAppOptions = {}) {
       );
     }
 
-    // 2. Parse optional X-Tomato-Chaos directive deterministically (request-scoped only).
     const chaosDirective = parseChaosHeader(c.req.header(CHAOS_HEADER_NAME));
     if ("invalidReason" in chaosDirective) {
       return c.json(
@@ -446,7 +467,6 @@ export function createApp(options: CreateAppOptions = {}) {
       );
     }
 
-    // 3. Build trusted TenantContext strictly from database lookup.
     const tenant: TenantContext = {
       teamId: authResult.teamId,
       apiKeyId: authResult.apiKeyId,
@@ -454,7 +474,6 @@ export function createApp(options: CreateAppOptions = {}) {
       policy: authResult.policy
     };
 
-    // 4. Validate request JSON & OpenAI schema.
     let body: unknown;
     try {
       body = await c.req.json();
@@ -487,7 +506,37 @@ export function createApp(options: CreateAppOptions = {}) {
       );
     }
 
-    // 5. Build deterministic candidate plan (explicit single candidate or policy-ranked list).
+    let costProfiles: readonly ProviderCostProfile[];
+    if (options.routingConfig?.costProfiles !== undefined) {
+      costProfiles = options.routingConfig.costProfiles;
+    } else {
+      const parsedProfiles = parseCostProfilesJson(env.PROVIDER_COST_PROFILES_JSON);
+      if ("error" in parsedProfiles) {
+        return c.json(
+          createOpenAiError(parsedProfiles.error, "provider_error", "pricing_config_invalid"),
+          503
+        );
+      }
+      costProfiles = parsedProfiles.profiles;
+    }
+
+    let usdToInrRate: number | undefined;
+    if (options.usdToInrRate !== undefined) {
+      usdToInrRate = options.usdToInrRate;
+    } else {
+      const parsedRate = parseUsdToInrRate(env.USD_TO_INR_RATE);
+      if ("error" in parsedRate) {
+        return c.json(
+          createOpenAiError(parsedRate.error, "provider_error", "pricing_config_invalid"),
+          503
+        );
+      }
+      usdToInrRate = parsedRate.rate;
+    }
+
+    const enforceInrRequested =
+      options.enforceInrBudget ?? env.ENFORCE_INR_BUDGET === "true";
+
     const plan = buildCandidatePlan({
       request: parsed.data,
       teamPolicy: authResult.policy,
@@ -497,7 +546,10 @@ export function createApp(options: CreateAppOptions = {}) {
           env.CLOUDFLARE_WORKERS_AI_MODEL || CLOUDFLARE_DEFAULT_CHAT_MODEL
       },
       latencyTracker: defaultLatencyTracker,
-      routingConfig: options.routingConfig
+      routingConfig: {
+        ...options.routingConfig,
+        costProfiles
+      }
     });
 
     if (!plan) {
@@ -512,6 +564,128 @@ export function createApp(options: CreateAppOptions = {}) {
       );
     }
 
+    const candidateProfiles = plan.candidates.map((cand) => ({
+      candidate: cand,
+      profile: findCostProfile(costProfiles, cand.provider, cand.model)
+    }));
+    const allCandidatesPriced =
+      candidateProfiles.length > 0 &&
+      candidateProfiles.every((item) => item.profile !== undefined);
+    const pricingReady = allCandidatesPriced && usdToInrRate !== undefined;
+
+    if (enforceInrRequested && !pricingReady) {
+      return c.json(
+        createOpenAiError(
+          "Pricing configuration (PROVIDER_COST_PROFILES_JSON and USD_TO_INR_RATE) is required for INR budget enforcement.",
+          "provider_error",
+          "pricing_not_configured"
+        ),
+        503
+      );
+    }
+
+    let rpm;
+    try {
+      rpm = await repo.consumeApiKeyRpm(
+        authResult.teamId,
+        authResult.apiKeyId,
+        authResult.keyRpmLimit,
+        nowMs
+      );
+    } catch {
+      return c.json(
+        createOpenAiError(
+          "Rate limit service failed.",
+          "api_error",
+          "rate_limit_backend_error"
+        ),
+        500
+      );
+    }
+
+    const rateLimitHeaders: Record<string, string> = {
+      "x-ratelimit-limit": String(rpm.limit),
+      "x-ratelimit-remaining": String(rpm.remaining),
+      "x-ratelimit-reset": String(rpm.resetEpochSeconds)
+    };
+    for (const [k, v] of Object.entries(rateLimitHeaders)) {
+      c.header(k, v);
+    }
+
+    if (!rpm.allowed) {
+      c.header("retry-after", String(rpm.retryAfterSeconds));
+      return c.json(
+        createOpenAiError(
+          `Rate limit of ${rpm.limit} requests per minute exceeded for this API key.`,
+          "rate_limit_error",
+          "rate_limit_exceeded"
+        ),
+        429
+      );
+    }
+
+    const estimatedTokens = estimateRequestTokens(parsed.data);
+    const reserveTokens = estimatedTokens.inputTokens + estimatedTokens.outputTokens;
+    let reserveCostInr = "0.000000";
+    let reservationPricingSource: string | undefined;
+    let reservationPricingDate: string | undefined;
+    let reservationExchangeRate: string | undefined;
+
+    if (pricingReady && usdToInrRate !== undefined) {
+      let maxCostNum = -1;
+      for (const item of candidateProfiles) {
+        const est = calculateEstimatedCostInr({
+          inputTokens: estimatedTokens.inputTokens,
+          outputTokens: estimatedTokens.outputTokens,
+          profile: item.profile!,
+          usdToInrRate
+        });
+        const numeric = Number(est.costInr);
+        if (numeric > maxCostNum) {
+          maxCostNum = numeric;
+          reserveCostInr = est.costInr;
+          reservationPricingSource = est.pricingSource;
+          reservationPricingDate = est.pricingEffectiveDate;
+          reservationExchangeRate = est.exchangeRateUsdToInr;
+        }
+      }
+    }
+
+    let reservation;
+    try {
+      reservation = await repo.reserveTeamBudget({
+        teamId: authResult.teamId,
+        apiKeyId: authResult.apiKeyId,
+        requestId,
+        stream: parsed.data.stream,
+        reserveTokens,
+        reserveCostInr,
+        enforceInr: enforceInrRequested || pricingReady,
+        pricingSource: reservationPricingSource,
+        pricingEffectiveDate: reservationPricingDate,
+        exchangeRateUsdToInr: reservationExchangeRate,
+        nowMs
+      });
+    } catch {
+      return c.json(
+        createOpenAiError(
+          "Budget reservation service failed.",
+          "api_error",
+          "budget_backend_error"
+        ),
+        500
+      );
+    }
+
+    if (!reservation.allowed) {
+      const msg =
+        reservation.reason === "team_token_budget_exceeded"
+          ? `Team monthly token budget (${reservation.limit}) exceeded for period ${reservation.periodStart}.`
+          : `Team monthly INR spend budget (${reservation.limit}) exceeded for period ${reservation.periodStart}.`;
+      return c.json(createOpenAiError(msg, "rate_limit_error", reservation.reason), 429);
+    }
+
+    const ledgerId = reservation.ledgerId;
     const registry = getRegistry(env);
     const retryPolicy: Partial<RetryPolicyConfig> = {
       ...DEFAULT_RETRY_POLICY,
@@ -524,10 +698,81 @@ export function createApp(options: CreateAppOptions = {}) {
       ...options.retryPolicy
     };
 
+    const computeActualSettlementCost = (
+      provider: ProviderId,
+      model: string,
+      inputTokens: number,
+      outputTokens: number
+    ) => {
+      const profile = findCostProfile(costProfiles, provider, model);
+      if (!profile || usdToInrRate === undefined) {
+        return undefined;
+      }
+      return calculateEstimatedCostInr({
+        inputTokens,
+        outputTokens,
+        profile,
+        usdToInrRate
+      });
+    };
+
+    const onStreamComplete = async (report: SseStreamFinalReport): Promise<void> => {
+      const actualModel =
+        report.model ??
+        plan.candidates.find((cand) => cand.provider === report.provider)?.model;
+
+      if (report.outcome === "completed") {
+        if (report.usage && actualModel) {
+          const cost = computeActualSettlementCost(
+            report.provider,
+            actualModel,
+            report.usage.prompt_tokens,
+            report.usage.completion_tokens
+          );
+          await repo.settleUsage({
+            teamId: authResult.teamId,
+            ledgerId,
+            outcome: "completed",
+            provider: report.provider,
+            model: actualModel,
+            inputTokens: report.usage.prompt_tokens,
+            outputTokens: report.usage.completion_tokens,
+            totalTokens: report.usage.total_tokens,
+            estimatedCostInr: cost?.costInr,
+            pricingSource: cost?.pricingSource,
+            pricingEffectiveDate: cost?.pricingEffectiveDate,
+            exchangeRateUsdToInr: cost?.exchangeRateUsdToInr,
+            providerMetering: report.metering
+          });
+          return;
+        }
+        await repo.settleUsage({
+          teamId: authResult.teamId,
+          ledgerId,
+          outcome: "completed_usage_unavailable",
+          provider: report.provider,
+          model: actualModel,
+          providerMetering: report.metering
+        });
+        return;
+      }
+
+      await repo.settleUsage({
+        teamId: authResult.teamId,
+        ledgerId,
+        outcome: report.outcome === "cancelled" ? "cancelled" : "failed",
+        provider: report.provider,
+        model: actualModel,
+        providerMetering: report.metering,
+        errorCode: report.errorCode
+      });
+    };
+
     const requestContext = {
       tenant,
       signal: c.req.raw.signal,
-      timeoutMs: resolveTimeoutMs(env.PROVIDER_TIMEOUT_MS)
+      timeoutMs: resolveTimeoutMs(env.PROVIDER_TIMEOUT_MS),
+      onStreamComplete: parsed.data.stream ? onStreamComplete : undefined
     };
 
     const commonExecOptions = {
@@ -554,6 +799,7 @@ export function createApp(options: CreateAppOptions = {}) {
           "content-type": "text/event-stream; charset=utf-8",
           "cache-control": "no-cache, no-transform",
           [REQUEST_ID_HEADER]: requestId,
+          ...rateLimitHeaders,
           "x-tomato-provider": diagnostics.provider,
           "x-tomato-model": diagnostics.model,
           "x-tomato-routing-mode": plan.mode,
@@ -570,6 +816,45 @@ export function createApp(options: CreateAppOptions = {}) {
       const { result, diagnostics } =
         await executeChatWithResilience(commonExecOptions);
 
+      const usage = result.data.usage;
+      const actualModel = result.data.model || diagnostics.model;
+      try {
+        if (usage) {
+          const cost = computeActualSettlementCost(
+            diagnostics.provider,
+            actualModel,
+            usage.prompt_tokens,
+            usage.completion_tokens
+          );
+          await repo.settleUsage({
+            teamId: authResult.teamId,
+            ledgerId,
+            outcome: "completed",
+            provider: diagnostics.provider,
+            model: actualModel,
+            inputTokens: usage.prompt_tokens,
+            outputTokens: usage.completion_tokens,
+            totalTokens: usage.total_tokens,
+            estimatedCostInr: cost?.costInr,
+            pricingSource: cost?.pricingSource,
+            pricingEffectiveDate: cost?.pricingEffectiveDate,
+            exchangeRateUsdToInr: cost?.exchangeRateUsdToInr,
+            providerMetering: result.meta.metering
+          });
+        } else {
+          await repo.settleUsage({
+            teamId: authResult.teamId,
+            ledgerId,
+            outcome: "completed_usage_unavailable",
+            provider: diagnostics.provider,
+            model: actualModel,
+            providerMetering: result.meta.metering
+          });
+        }
+      } catch {
+        // Never convert a completed upstream response into a 500 on settlement error.
+      }
+
       c.header("x-tomato-provider", diagnostics.provider);
       c.header("x-tomato-model", diagnostics.model);
       c.header("x-tomato-routing-mode", plan.mode);
@@ -581,6 +866,22 @@ export function createApp(options: CreateAppOptions = {}) {
 
       return c.json(result.data, 200);
     } catch (err) {
+      const settleOutcome =
+        err instanceof ProviderAdapterError && err.code === "client_cancelled"
+          ? "cancelled"
+          : "failed";
+      await repo
+        .settleUsage({
+          teamId: authResult.teamId,
+          ledgerId,
+          outcome: settleOutcome,
+          provider: err instanceof ProviderAdapterError ? err.provider : undefined,
+          errorCode: err instanceof ProviderAdapterError ? err.code : "internal_error"
+        })
+        .catch(() => {
+          // Preserve primary error response.
+        });
+
       if (err instanceof ProviderAdapterError) {
         if (err.retryAfterSeconds !== undefined) {
           c.header("retry-after", String(err.retryAfterSeconds));

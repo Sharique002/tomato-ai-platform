@@ -7,7 +7,8 @@ import type {
   ProviderHealthStatus,
   ProviderId,
   ProviderMeteringMetadata,
-  TenantContext
+  TenantContext,
+  TokenUsage
 } from "@tomato-ai/contracts";
 
 /**
@@ -25,10 +26,20 @@ export interface AbortSignalLike {
   removeEventListener(type: "abort", listener: () => void): void;
 }
 
+export interface SseStreamFinalReport {
+  readonly provider: ProviderId;
+  readonly model?: string;
+  readonly outcome: "completed" | "error" | "cancelled";
+  readonly usage?: TokenUsage;
+  readonly metering?: ProviderMeteringMetadata;
+  readonly errorCode?: string;
+}
+
 export interface ProviderRequestContext {
   readonly tenant: TenantContext;
   readonly signal?: AbortSignalLike;
   readonly timeoutMs?: number;
+  readonly onStreamComplete?: (report: SseStreamFinalReport) => void | Promise<void>;
 }
 
 export interface ProviderResultMetadata {

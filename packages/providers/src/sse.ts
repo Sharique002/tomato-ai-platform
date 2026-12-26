@@ -1,6 +1,13 @@
-import { createOpenAiError, type ProviderId } from "@tomato-ai/contracts";
+import {
+  createOpenAiError,
+  type ProviderId,
+  type ProviderMeteringMetadata,
+  type TokenUsage
+} from "@tomato-ai/contracts";
 import { ProviderAdapterError, redactSensitiveText } from "./errors";
 import { mapAbortOrNetworkError, type TimeoutAbortHandle } from "./http";
+import { extractUsageAndMetering } from "./normalize";
+import type { SseStreamFinalReport } from "./types";
 
 const encoder = new TextEncoder();
 
@@ -68,17 +75,20 @@ export interface OpenSseStreamOptions {
   response: Response;
   abortHandle: TimeoutAbortHandle;
   secrets?: readonly (string | undefined)[];
+  onComplete?: (report: SseStreamFinalReport) => void | Promise<void>;
 }
 
 /**
  * Peeks only until the first valid SSE data event (so pre-content provider errors
  * become clean HTTP JSON errors instead of broken 200 OK streams), then forwards
- * all subsequent SSE events incrementally without buffering the full response.
+ * all subsequent SSE events incrementally without buffering or altering payloads.
+ * Inspects chunk usage/metering metadata and calls `onComplete` exactly once
+ * after the stream commits (never on pre-first-event failures).
  */
 export async function openOpenAiSseStream(
   options: OpenSseStreamOptions
 ): Promise<ReadableStream<Uint8Array>> {
-  const { provider, response, abortHandle, secrets = [] } = options;
+  const { provider, response, abortHandle, secrets = [], onComplete } = options;
   if (!response.body) {
     abortHandle.cleanup();
     throw new ProviderAdapterError(
@@ -96,8 +106,66 @@ export async function openOpenAiSseStream(
   let upstreamDone = false;
   let sawDoneMarker = false;
   let closed = false;
+  let reportedComplete = false;
   let firstEvent: string | null = null;
   const pendingEvents: string[] = [];
+
+  // Capture header-level metering (e.g., Cloudflare cf-ai-neurons) upfront if present.
+  const initialHeaderMetering = extractUsageAndMetering(
+    undefined,
+    undefined,
+    response.headers
+  ).metering;
+  let capturedUsage: TokenUsage | undefined;
+  let capturedMetering: ProviderMeteringMetadata | undefined = initialHeaderMetering;
+  let capturedModel: string | undefined;
+
+  const inspectUsageChunk = (parsed: unknown): void => {
+    if (!isRecord(parsed)) {
+      return;
+    }
+    if (typeof parsed.model === "string" && parsed.model.length > 0) {
+      capturedModel = parsed.model;
+    }
+    if (parsed.usage !== undefined || parsed.neurons !== undefined || parsed.neuron_count !== undefined) {
+      const extracted = extractUsageAndMetering(
+        parsed.usage,
+        parsed,
+        response.headers
+      );
+      if (extracted.usage) {
+        capturedUsage = extracted.usage;
+      }
+      if (extracted.metering) {
+        capturedMetering = {
+          ...(capturedMetering ?? {}),
+          ...extracted.metering
+        };
+      }
+    }
+  };
+
+  const notifyComplete = async (
+    outcome: SseStreamFinalReport["outcome"],
+    errorCode?: string
+  ): Promise<void> => {
+    if (reportedComplete || !onComplete) {
+      return;
+    }
+    reportedComplete = true;
+    try {
+      await onComplete({
+        provider,
+        model: capturedModel,
+        outcome,
+        usage: capturedUsage,
+        metering: capturedMetering,
+        errorCode
+      });
+    } catch {
+      // Never break stream teardown if usage settlement fails.
+    }
+  };
 
   const cleanup = async (abortUpstream = false): Promise<void> => {
     if (closed) {
@@ -184,8 +252,8 @@ export async function openOpenAiSseStream(
         if (embeddedErr) {
           throw embeddedErr;
         }
+        inspectUsageChunk(parsed);
         firstEvent = data;
-        // Preserve any extra events from the same TCP chunk for incremental pull().
         for (let j = i + 1; j < events.length; j++) {
           const rest = events[j];
           if (rest !== undefined) {
@@ -219,6 +287,7 @@ export async function openOpenAiSseStream(
       sawDoneMarker = true;
       controller.enqueue(encoder.encode("data: [DONE]\n\n"));
       await cleanup(false);
+      await notifyComplete("completed");
       controller.close();
       return true;
     }
@@ -234,6 +303,7 @@ export async function openOpenAiSseStream(
         )
       );
       await cleanup(false);
+      await notifyComplete("error", "invalid_provider_stream");
       controller.close();
       return true;
     }
@@ -242,19 +312,22 @@ export async function openOpenAiSseStream(
     if (embeddedErr) {
       controller.enqueue(formatSseErrorEvent(embeddedErr.message, embeddedErr.code));
       await cleanup(false);
+      await notifyComplete("error", embeddedErr.code);
       controller.close();
       return true;
     }
 
+    inspectUsageChunk(parsed);
     controller.enqueue(encoder.encode(`data: ${data}\n\n`));
     return false;
   };
 
   return new ReadableStream<Uint8Array>({
-    start(controller) {
+    async start(controller) {
       controller.enqueue(encoder.encode(`data: ${firstEvent}\n\n`));
       if (firstEvent === "[DONE]") {
-        void cleanup(false);
+        await cleanup(false);
+        await notifyComplete("completed");
         controller.close();
       }
     },
@@ -295,6 +368,7 @@ export async function openOpenAiSseStream(
             controller.enqueue(encoder.encode("data: [DONE]\n\n"));
           }
           await cleanup(false);
+          await notifyComplete("completed");
           controller.close();
         }
       } catch (err) {
@@ -304,6 +378,10 @@ export async function openOpenAiSseStream(
             controller.enqueue(formatSseErrorEvent(mapped.message, mapped.code));
           }
           await cleanup(false);
+          await notifyComplete(
+            abortHandle.wasExternallyAborted() ? "cancelled" : "error",
+            mapped.code
+          );
           controller.close();
         }
       }
@@ -311,6 +389,7 @@ export async function openOpenAiSseStream(
 
     async cancel() {
       await cleanup(true);
+      await notifyComplete("cancelled", "client_cancelled");
     }
   });
 }

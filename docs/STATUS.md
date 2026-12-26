@@ -1,50 +1,35 @@
 # Tomato AI — Status & Milestone Acceptance Matrix
 
-**Last Updated:** 2026-12-26 (Phase 03 / M2)
-**Budget:** ₹0 local development only (no paid providers, plans, or infrastructure)
+**Last Updated:** 2026-12-26 (Phase 04 / M3)
+**Budget:** ₹0 local development only
 
 ## M1 — Gateway, Provider Integration, Streaming, Tools & Team API Keys
-
 **Status: LOCALLY VERIFIED** *(public Neon Free + Cloudflare Hyperdrive deployment pending)*
-
-Evidence recorded prior to Phase 03:
-- **35 unit/contract tests** passed (Vitest, mocked `fetch` / in-memory repo).
-- **2 real PostgreSQL 16 integration tests** passed as restricted `tomato_app` role (`FORCE ROW LEVEL SECURITY`, pooled connection reuse isolation, hash-only storage, revocation).
-- **2 live gateway provider tests** passed (`npm run test:live`: 2 passed, 0 failed, 0 skipped):
-  - Groq (`openai/gpt-oss-20b`): normal response, SSE streaming, tool calling.
-  - Cloudflare Workers AI (`@cf/zai-org/glm-4.7-flash`): normal response, SSE streaming, tool calling.
-
-Pending remote deployment item (not claimed as deployed):
-- Public Neon Free PostgreSQL + Cloudflare Hyperdrive creation and Worker deployment.
+- 35 unit/contract tests, 2 real PG16 RLS tests, 2 live provider tests (`npm run test:live`: Groq `openai/gpt-oss-20b` + Cloudflare `@cf/zai-org/glm-4.7-flash` normal/SSE/tools).
 
 ## M2 — Routing, Fallback, Retries, Circuit Breakers & Chaos
+**Status: IMPLEMENTED & MOCK-TESTED** *(Phase 03, CI green)*
+- All 4 policies (`cheapest`, `fastest`, `best_quality`, `balanced`), explicit model preservation, retries/backoff/`Retry-After`, isolate-local circuit breaker, `X-Tomato-Chaos` both directions, SSE pre-first-event fallback vs mid-stream isolation.
+
+## M3 — Team Budgets, Token Limits & RPM Limits
 
 | Requirement | Status | Evidence |
 |---|---|---|
-| `cheapest` routing (configurable cost profile + missing-cost fallback order) | `TESTED` (mocked) | `resilience.test.ts`, `m2.gateway.test.ts` (no invented vendor rates) |
-| `fastest` routing (isolate-local EWMA + deterministic cold-start) | `TESTED` (mocked) | `resilience.test.ts`, `m2.gateway.test.ts` |
-| `best_quality` routing (explicit provisional ranking) | `TESTED` (mocked) | `resilience.test.ts`, `m2.gateway.test.ts` (pending M6 eval data) |
-| `balanced` routing (documented `0.35/0.35/0.30` weights + tie-break) | `TESTED` (mocked) | `resilience.test.ts` |
-| Explicit model preservation (`groq/...`, `cloudflare-workers-ai/...`, `openai/gpt-oss-20b`, `@cf/...`) | `TESTED` (mocked) | `gateway.contract.test.ts`, `m2.gateway.test.ts` |
-| Bounded retries, jittered exponential backoff & `Retry-After` cap | `TESTED` (mocked) | `429`, `5xx`, timeout/network, permanent `401` skip, cancel during backoff |
-| Automatic cross-provider fallback & all-providers-unavailable error | `TESTED` (mocked) | `resilience.test.ts`, `m2.gateway.test.ts` |
-| Isolate-local circuit breaker (`CLOSED -> OPEN -> HALF_OPEN -> CLOSED`) | `TESTED` (mocked) | Threshold, skip open, probe success/fail/release, permanent/chaos exclusion |
-| `X-Tomato-Chaos: fail-provider=<provider-name>` (both directions + invalid rejection) | `TESTED` (mocked) | `fail-provider=groq` & `fail-provider=cloudflare-workers-ai`; breaker & next request unaffected |
-| SSE pre-first-event fallback vs no mid-stream provider switch | `TESTED` (mocked) | `resilience.test.ts`, `m2.gateway.test.ts` |
-| Routing headers (`x-tomato-provider`, `model`, `routing-mode`, `routing-policy`, `fallback-count`, `retry-count`) | `TESTED` (mocked) | `m2.gateway.test.ts` |
+| Versioned migration `0002` (`token_budget`, `api_keys.rpm_limit` backfill, rate windows, usage periods, usage ledger) | `LIVE_VERIFIED` (local PG16) | Applied + idempotency re-verified; all 5 tenant tables have `FORCE ROW LEVEL SECURITY` |
+| Per-API-key fixed 1-minute UTC RPM limit (atomic upsert, headers, window reset, key & team isolation) | `TESTED` + `LIVE_VERIFIED` (local PG16) | `m3.gateway.test.ts` + real concurrent `Promise.all` race test in `postgres.rls.test.ts` |
+| Per-team monthly UTC token budget (atomic reservation, reconciliation, failure/cancel release) | `TESTED` + `LIVE_VERIFIED` (local PG16) | `m3.gateway.test.ts` + real concurrent `Promise.all` race test in `postgres.rls.test.ts` |
+| INR budget accounting (validated runtime rate-card JSON, FX rate, `cost_is_estimate`, missing pricing rejection) | `TESTED` + `LIVE_VERIFIED` (local PG16) | `m3.gateway.test.ts` + real concurrent INR reservation race test in `postgres.rls.test.ts` (zero invented vendor rates) |
+| Non-stream & streaming usage capture (present vs absent, Neurons kept separate, zero double-count on retry/fallback) | `TESTED` (mocked) + PG ledger verified | `m3.gateway.test.ts` + `postgres.rls.test.ts` (`completed_usage_unavailable` with `NULL` counts when omitted) |
+| Cross-tenant RLS & pooled connection reuse across all 5 tables as restricted `tomato_app` | `LIVE_VERIFIED` (local PG16) | `postgres.rls.test.ts` (`42501` denied on cross-tenant `INSERT`, 0 rows unset & cross-tenant) |
 
-**M2 Notes & Limitations:**
-- Circuit breaker and EWMA latency tracker are **isolate-local** in-memory structures (not globally coordinated across Cloudflare Workers PoPs).
-- Cost profiles default to empty (missing-cost deterministic fallback order) so zero fake pricing claims exist.
-- Quality rankings are provisional configured rankings pending M6 prompt evaluation results.
+## Known M3 Limitations
+- Default `ENFORCE_INR_BUDGET="false"` and no vendor prices are hardcoded; strict INR enforcement requires operator-supplied `PROVIDER_COST_PROFILES_JSON` and `USD_TO_INR_RATE`.
+- Streaming calls without `stream_options.include_usage` (or where upstream omits usage) settle as `completed_usage_unavailable` with `NULL` token/cost fields and release the reservation rather than fabricating zero usage.
+- M3 tests use local PostgreSQL 16 + mocked provider `fetch`; remote Neon/Hyperdrive deployment remains pending.
 
-## M3–M8 — Not Started
-
-| Milestone | Scope | Status |
-|---|---|---|
-| **M3** | Team budgets, token limits and RPM limits | Not started |
-| **M4** | Tenant-isolated semantic cache | Not started |
-| **M5** | PII redaction, blocked topics and JSON Schema guardrails | Not started |
-| **M6** | Prompt registry, datasets, evaluations and promotion | Not started |
-| **M7** | Tracing, metrics, dashboard and spend visibility | Not started |
-| **M8** | Refund-resolution reference agent | Not started |
+## M4–M8 — Not Started
+- **M4:** Tenant-isolated semantic cache
+- **M5:** PII redaction, blocked topics and JSON Schema guardrails
+- **M6:** Prompt registry, datasets, evaluations and promotion
+- **M7:** Tracing, metrics, dashboard and spend visibility
+- **M8:** Refund-resolution reference agent

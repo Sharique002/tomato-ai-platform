@@ -8,14 +8,9 @@ import {
   type ProviderId,
   type TenantContext
 } from "@tomato-ai/contracts";
-import {
-  extractApiKeyPrefix,
-  generateApiKey,
-  hashApiKey,
-  type ProvisionTeamInput,
-  type TeamRepository
-} from "@tomato-ai/db";
+import { generateApiKey, hashApiKey } from "@tomato-ai/db";
 import { createApp } from "../src/app";
+import { createInMemoryTeamRepo } from "./in-memory-repo";
 
 const BASE_TEST_ENV = {
   ENVIRONMENT: "test",
@@ -24,142 +19,6 @@ const BASE_TEST_ENV = {
   CLOUDFLARE_ACCOUNT_ID: "acct-mock-gateway",
   CLOUDFLARE_API_TOKEN: "cf_mock_gateway_token_123456"
 };
-
-function createInMemoryTeamRepo(): TeamRepository & { storedHashes: Set<string>; rawKeysSeen: Set<string> } {
-  const teams = new Map<
-    string,
-    {
-      id: string;
-      name: string;
-      rpmLimit: number;
-      budgetInr: string;
-      blockedTopics: string[];
-      routingPolicy: "balanced" | "cheapest" | "fastest" | "best_quality";
-      defaultProvider: ProviderId;
-      createdAt: string;
-      updatedAt: string;
-    }
-  >();
-  const keys = new Map<
-    string,
-    {
-      id: string;
-      teamId: string;
-      keyHash: string;
-      keyPrefix: string;
-      active: boolean;
-      createdAt: string;
-      lastUsedAt: string | null;
-      revokedAt: string | null;
-    }
-  >();
-  const storedHashes = new Set<string>();
-  const rawKeysSeen = new Set<string>();
-
-  return {
-    storedHashes,
-    rawKeysSeen,
-    async provisionTeam(input: ProvisionTeamInput = {}) {
-      const apiKey = generateApiKey();
-      rawKeysSeen.add(apiKey);
-      const keyHash = await hashApiKey(apiKey);
-      storedHashes.add(keyHash);
-      const keyPrefix = extractApiKeyPrefix(apiKey);
-      const teamId = crypto.randomUUID();
-      const apiKeyId = crypto.randomUUID();
-      const now = new Date().toISOString();
-      const budgetInr =
-        typeof input.budgetInr === "number"
-          ? input.budgetInr.toFixed(4)
-          : input.budgetInr ?? "500.0000";
-
-      const team = {
-        id: teamId,
-        name: input.name ?? `eval-team-${teamId.slice(0, 8)}`,
-        rpmLimit: input.rpmLimit ?? 60,
-        budgetInr,
-        blockedTopics: [...(input.blockedTopics ?? [])],
-        routingPolicy: input.routingPolicy ?? "balanced",
-        defaultProvider: input.defaultProvider ?? "groq",
-        createdAt: now,
-        updatedAt: now
-      };
-      teams.set(teamId, team);
-      keys.set(keyHash, {
-        id: apiKeyId,
-        teamId,
-        keyHash,
-        keyPrefix,
-        active: true,
-        createdAt: now,
-        lastUsedAt: null,
-        revokedAt: null
-      });
-
-      return {
-        teamId,
-        apiKeyId,
-        keyPrefix,
-        apiKey,
-        policy: {
-          name: team.name,
-          rpmLimit: team.rpmLimit,
-          budgetInr: team.budgetInr,
-          blockedTopics: team.blockedTopics,
-          routingPolicy: team.routingPolicy,
-          defaultProvider: team.defaultProvider
-        },
-        createdAt: now
-      };
-    },
-    async authenticateApiKeyHash(keyHash) {
-      const key = keys.get(keyHash);
-      if (!key) {
-        return { status: "invalid" };
-      }
-      if (!key.active || key.revokedAt !== null) {
-        return { status: "revoked" };
-      }
-      const team = teams.get(key.teamId);
-      if (!team) {
-        return { status: "invalid" };
-      }
-      key.lastUsedAt = new Date().toISOString();
-      return {
-        status: "authenticated",
-        teamId: team.id,
-        apiKeyId: key.id,
-        keyPrefix: key.keyPrefix,
-        policy: {
-          name: team.name,
-          rpmLimit: team.rpmLimit,
-          budgetInr: team.budgetInr,
-          blockedTopics: team.blockedTopics,
-          routingPolicy: team.routingPolicy,
-          defaultProvider: team.defaultProvider
-        }
-      };
-    },
-    async getTeamById(teamId) {
-      return teams.get(teamId) ?? null;
-    },
-    async listApiKeysForTeam(teamId) {
-      return [...keys.values()]
-        .filter((k) => k.teamId === teamId)
-        .map(({ keyHash: _omit, ...meta }) => meta);
-    },
-    async revokeApiKey(teamId, apiKeyId) {
-      for (const key of keys.values()) {
-        if (key.teamId === teamId && key.id === apiKeyId && key.active) {
-          key.active = false;
-          key.revokedAt = new Date().toISOString();
-          return true;
-        }
-      }
-      return false;
-    }
-  };
-}
 
 describe("@tomato-ai/gateway contract tests (Phase 02A + 02B)", () => {
   it("GET /health stays public and reports honest implemented vs pending capabilities", async () => {
@@ -173,7 +32,10 @@ describe("@tomato-ai/gateway contract tests (Phase 02A + 02B)", () => {
     expect(parsed.status).toBe("ok");
     expect(parsed.capabilities.implemented).toContain("team-auth-and-api-keys");
     expect(parsed.capabilities.implemented).toContain("tenant-isolation-rls");
-    expect(parsed.capabilities.notImplemented).toContain("rpm-rate-limiting");
+    expect(parsed.capabilities.implemented).toContain("per-key-rpm-rate-limiting");
+    expect(parsed.capabilities.implemented).toContain("team-token-budget-reservations");
+    expect(parsed.capabilities.implemented).toContain("inr-budget-accounting");
+    expect(parsed.capabilities.notImplemented).toContain("semantic-cache-pgvector");
   });
 
   it("propagates safe x-request-id and replaces unsafe values", async () => {
