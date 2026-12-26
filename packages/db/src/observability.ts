@@ -5,6 +5,7 @@ import type {
   ObservabilityOverview,
   ObservabilityProviderMetric,
   ObservabilityTimeseriesPoint,
+  PricingCoverage,
   ProviderId,
   RequestTraceSummary,
   TraceCacheStatus,
@@ -153,6 +154,18 @@ function toInr6(v: unknown): string {
   return toNum(v, 0).toFixed(6);
 }
 
+function computePricingCoverage(
+  reportedCount: number,
+  pricedReportedCount: number
+): { coverage: PricingCoverage; priced: number; unpriced: number } {
+  const reported = Math.max(0, reportedCount);
+  const priced = Math.max(0, Math.min(pricedReportedCount, reported));
+  const unpriced = reported - priced;
+  const coverage: PricingCoverage =
+    priced === 0 ? "unavailable" : priced === reported ? "complete" : "partial";
+  return { coverage, priced, unpriced };
+}
+
 export function currentUtcPeriodStart(nowMs = Date.now()): string {
   const d = new Date(nowMs);
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-01`;
@@ -275,7 +288,11 @@ function buildOverviewFromRow(
     1,
     (Date.parse(filter.endIso) - Date.parse(filter.startIso)) / 60_000
   );
-  const hasEst = Boolean(row?.has_estimated_spend);
+  const cov = computePricingCoverage(
+    toNum(row?.reported_count),
+    toNum(row?.priced_reported_count)
+  );
+  const isComplete = cov.coverage === "complete";
   return {
     window_start: filter.startIso,
     window_end: filter.endIso,
@@ -302,8 +319,11 @@ function buildOverviewFromRow(
     output_tokens: toNum(row?.output_tokens),
     total_tokens: toNum(row?.total_tokens),
     status_distribution: statusDist,
-    estimated_spend_inr: hasEst ? toInr6(row?.estimated_spend_inr) : null,
-    cost_is_estimate: hasEst,
+    estimated_spend_inr: isComplete ? toInr6(row?.estimated_spend_inr) : null,
+    cost_is_estimate: isComplete,
+    pricing_coverage: cov.coverage,
+    priced_reported_count: cov.priced,
+    unpriced_reported_count: cov.unpriced,
     consistency: "eventually_consistent_async"
   };
 }
@@ -311,7 +331,11 @@ function buildOverviewFromRow(
 function mapProviderMetricRow(r: Record<string, unknown>): ObservabilityProviderMetric {
   const total = toNum(r.total_requests);
   const failed = toNum(r.failed_requests);
-  const hasEst = Boolean(r.has_estimated_cost);
+  const cov = computePricingCoverage(
+    toNum(r.reported_count),
+    toNum(r.priced_reported_count)
+  );
+  const isComplete = cov.coverage === "complete";
   return {
     provider: String(r.provider),
     total_requests: total,
@@ -326,8 +350,11 @@ function mapProviderMetricRow(r: Record<string, unknown>): ObservabilityProvider
     input_tokens: toNum(r.input_tokens),
     output_tokens: toNum(r.output_tokens),
     total_tokens: toNum(r.total_tokens),
-    estimated_cost_inr: hasEst ? toInr6(r.estimated_cost_inr) : null,
-    cost_is_estimate: hasEst
+    estimated_cost_inr: isComplete ? toInr6(r.estimated_cost_inr) : null,
+    cost_is_estimate: isComplete,
+    pricing_coverage: cov.coverage,
+    priced_reported_count: cov.priced,
+    unpriced_reported_count: cov.unpriced
   };
 }
 
@@ -514,7 +541,8 @@ export function createObservabilityRepository(run: DbRunner): ObservabilityRepos
           const spendRes = await tx.query(
             `SELECT
               COALESCE(SUM(estimated_cost_inr) FILTER (WHERE accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL), 0)::numeric(14,6) AS estimated_spend_inr,
-              COALESCE(BOOL_OR(accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL), FALSE) AS has_estimated_spend
+              COUNT(*) FILTER (WHERE accounting_source = 'provider_reported')::bigint AS reported_count,
+              COUNT(*) FILTER (WHERE accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL)::bigint AS priced_reported_count
              FROM usage_ledger
              WHERE ${ledgerConds.join(" AND ")}`,
             ledgerParams
@@ -537,7 +565,8 @@ export function createObservabilityRepository(run: DbRunner): ObservabilityRepos
           const merged = {
             ...(aggRes.rows[0] ?? {}),
             estimated_spend_inr: spendRes.rows[0]?.estimated_spend_inr,
-            has_estimated_spend: spendRes.rows[0]?.has_estimated_spend
+            reported_count: spendRes.rows[0]?.reported_count,
+            priced_reported_count: spendRes.rows[0]?.priced_reported_count
           };
           return buildOverviewFromRow(merged, statusDist, filter);
         })
@@ -615,7 +644,8 @@ export function createObservabilityRepository(run: DbRunner): ObservabilityRepos
               SELECT
                 provider,
                 COALESCE(SUM(estimated_cost_inr) FILTER (WHERE accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL), 0)::numeric(14,6) AS est_cost,
-                COALESCE(BOOL_OR(accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL), FALSE) AS has_est
+                COUNT(*) FILTER (WHERE accounting_source = 'provider_reported')::bigint AS reported_count,
+                COUNT(*) FILTER (WHERE accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL)::bigint AS priced_reported_count
               FROM usage_ledger
               WHERE team_id = $1::uuid
                 AND provider IS NOT NULL
@@ -628,7 +658,8 @@ export function createObservabilityRepository(run: DbRunner): ObservabilityRepos
             SELECT
               ta.*,
               COALESCE(ca.est_cost, 0)::numeric(14,6) AS estimated_cost_inr,
-              COALESCE(ca.has_est, FALSE) AS has_estimated_cost
+              COALESCE(ca.reported_count, 0)::bigint AS reported_count,
+              COALESCE(ca.priced_reported_count, 0)::bigint AS priced_reported_count
             FROM trace_agg ta
             LEFT JOIN cost_agg ca ON ca.provider = ta.provider
             ORDER BY ta.total_requests DESC`,
@@ -680,7 +711,8 @@ export function createObservabilityRepository(run: DbRunner): ObservabilityRepos
                 provider,
                 model,
                 COALESCE(SUM(estimated_cost_inr) FILTER (WHERE accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL), 0)::numeric(14,6) AS est_cost,
-                COALESCE(BOOL_OR(accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL), FALSE) AS has_est
+                COUNT(*) FILTER (WHERE accounting_source = 'provider_reported')::bigint AS reported_count,
+                COUNT(*) FILTER (WHERE accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL)::bigint AS priced_reported_count
               FROM usage_ledger
               WHERE team_id = $1::uuid
                 AND provider IS NOT NULL
@@ -694,7 +726,8 @@ export function createObservabilityRepository(run: DbRunner): ObservabilityRepos
             SELECT
               ta.*,
               COALESCE(ca.est_cost, 0)::numeric(14,6) AS estimated_cost_inr,
-              COALESCE(ca.has_est, FALSE) AS has_estimated_cost
+              COALESCE(ca.reported_count, 0)::bigint AS reported_count,
+              COALESCE(ca.priced_reported_count, 0)::bigint AS priced_reported_count
             FROM trace_agg ta
             LEFT JOIN cost_agg ca ON ca.provider = ta.provider AND ca.model = ta.model
             ORDER BY ta.total_requests DESC
@@ -741,12 +774,18 @@ export function createObservabilityRepository(run: DbRunner): ObservabilityRepos
           const pRow = periodRes.rows[0];
 
           const flagRes = await tx.query(
-            `SELECT COALESCE(BOOL_OR(accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL), FALSE) AS has_reported_cost
+            `SELECT
+              COUNT(*) FILTER (WHERE accounting_source = 'provider_reported')::bigint AS reported_count,
+              COUNT(*) FILTER (WHERE accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL)::bigint AS priced_reported_count
                FROM usage_ledger
               WHERE team_id = $1::uuid AND period_start = $2::date`,
             [teamId, periodStart]
           );
-          const pricingAvailable = Boolean(flagRes.rows[0]?.has_reported_cost);
+          const teamCov = computePricingCoverage(
+            toNum(flagRes.rows[0]?.reported_count),
+            toNum(flagRes.rows[0]?.priced_reported_count)
+          );
+          const pricingAvailable = teamCov.coverage === "complete";
 
           const byProviderRes = await tx.query(
             `SELECT
@@ -755,7 +794,8 @@ export function createObservabilityRepository(run: DbRunner): ObservabilityRepos
               COALESCE(SUM(total_tokens) FILTER (WHERE accounting_source = 'provider_reported'), 0)::bigint AS provider_reported_tokens,
               COALESCE(SUM(estimated_tokens) FILTER (WHERE accounting_source = 'reservation_estimate'), 0)::bigint AS estimated_tokens,
               COALESCE(SUM(estimated_cost_inr) FILTER (WHERE accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL), 0)::numeric(14,6) AS est_cost,
-              COALESCE(BOOL_OR(accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL), FALSE) AS has_est,
+              COUNT(*) FILTER (WHERE accounting_source = 'provider_reported')::bigint AS reported_count,
+              COUNT(*) FILTER (WHERE accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL)::bigint AS priced_reported_count,
               COALESCE(SUM(estimated_usage_cost_inr) FILTER (WHERE accounting_source = 'reservation_estimate'), 0)::numeric(14,6) AS res_est_cost
              FROM usage_ledger
              WHERE team_id = $1::uuid AND period_start = $2::date AND provider IS NOT NULL
@@ -772,7 +812,8 @@ export function createObservabilityRepository(run: DbRunner): ObservabilityRepos
               COALESCE(SUM(total_tokens) FILTER (WHERE accounting_source = 'provider_reported'), 0)::bigint AS provider_reported_tokens,
               COALESCE(SUM(estimated_tokens) FILTER (WHERE accounting_source = 'reservation_estimate'), 0)::bigint AS estimated_tokens,
               COALESCE(SUM(estimated_cost_inr) FILTER (WHERE accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL), 0)::numeric(14,6) AS est_cost,
-              COALESCE(BOOL_OR(accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL), FALSE) AS has_est,
+              COUNT(*) FILTER (WHERE accounting_source = 'provider_reported')::bigint AS reported_count,
+              COUNT(*) FILTER (WHERE accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL)::bigint AS priced_reported_count,
               COALESCE(SUM(estimated_usage_cost_inr) FILTER (WHERE accounting_source = 'reservation_estimate'), 0)::numeric(14,6) AS res_est_cost
              FROM usage_ledger
              WHERE team_id = $1::uuid AND period_start = $2::date AND provider IS NOT NULL AND model IS NOT NULL
@@ -788,7 +829,8 @@ export function createObservabilityRepository(run: DbRunner): ObservabilityRepos
               COALESCE(SUM(total_tokens) FILTER (WHERE accounting_source = 'provider_reported'), 0)::bigint AS provider_reported_tokens,
               COALESCE(SUM(estimated_tokens) FILTER (WHERE accounting_source = 'reservation_estimate'), 0)::bigint AS estimated_tokens,
               COALESCE(SUM(estimated_cost_inr) FILTER (WHERE accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL), 0)::numeric(14,6) AS est_cost,
-              COALESCE(BOOL_OR(accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL), FALSE) AS has_est,
+              COUNT(*) FILTER (WHERE accounting_source = 'provider_reported')::bigint AS reported_count,
+              COUNT(*) FILTER (WHERE accounting_source = 'provider_reported' AND estimated_cost_inr IS NOT NULL)::bigint AS priced_reported_count,
               COALESCE(SUM(estimated_usage_cost_inr) FILTER (WHERE accounting_source = 'reservation_estimate'), 0)::numeric(14,6) AS res_est_cost
              FROM usage_ledger
              WHERE team_id = $1::uuid AND period_start = $2::date
@@ -824,35 +866,55 @@ export function createObservabilityRepository(run: DbRunner): ObservabilityRepos
             spend_inr_reservation_estimate: resEstSpendNum.toFixed(6),
             spend_inr_reserved: reservedSpendNum.toFixed(6),
             spend_utilization_pct:
-              budgetInrNum > 0
-                ? Math.round(((reportedSpendNum + resEstSpendNum + reservedSpendNum) / budgetInrNum) * 10000) / 100
-                : 0,
+              teamCov.unpriced > 0
+                ? null
+                : budgetInrNum > 0
+                  ? Math.round(((reportedSpendNum + resEstSpendNum + reservedSpendNum) / budgetInrNum) * 10000) / 100
+                  : 0,
             pricing_available: pricingAvailable,
+            pricing_coverage: teamCov.coverage,
+            priced_reported_count: teamCov.priced,
+            unpriced_reported_count: teamCov.unpriced,
             cost_is_estimate: true,
-            by_provider: byProviderRes.rows.map((r) => ({
-              provider: String(r.provider),
-              requests: toNum(r.requests),
-              provider_reported_tokens: toNum(r.provider_reported_tokens),
-              estimated_tokens: toNum(r.estimated_tokens),
-              estimated_cost_inr: r.has_est ? toInr6(r.est_cost) : null,
-              reservation_estimate_inr: toInr6(r.res_est_cost)
-            })),
-            by_model: byModelRes.rows.map((r) => ({
-              provider: String(r.provider),
-              model: String(r.model),
-              requests: toNum(r.requests),
-              provider_reported_tokens: toNum(r.provider_reported_tokens),
-              estimated_tokens: toNum(r.estimated_tokens),
-              estimated_cost_inr: r.has_est ? toInr6(r.est_cost) : null,
-              reservation_estimate_inr: toInr6(r.res_est_cost)
-            })),
-            daily_spend: dailyRes.rows.map((r) => ({
-              day: toDateStr(r.day),
-              provider_reported_tokens: toNum(r.provider_reported_tokens),
-              estimated_tokens: toNum(r.estimated_tokens),
-              estimated_cost_inr: r.has_est ? toInr6(r.est_cost) : null,
-              reservation_estimate_inr: toInr6(r.res_est_cost)
-            }))
+            by_provider: byProviderRes.rows.map((r) => {
+              const pCov = computePricingCoverage(toNum(r.reported_count), toNum(r.priced_reported_count));
+              return {
+                provider: String(r.provider),
+                requests: toNum(r.requests),
+                provider_reported_tokens: toNum(r.provider_reported_tokens),
+                estimated_tokens: toNum(r.estimated_tokens),
+                estimated_cost_inr: pCov.coverage === "complete" ? toInr6(r.est_cost) : null,
+                pricing_coverage: pCov.coverage,
+                unpriced_reported_count: pCov.unpriced,
+                reservation_estimate_inr: toInr6(r.res_est_cost)
+              };
+            }),
+            by_model: byModelRes.rows.map((r) => {
+              const mCov = computePricingCoverage(toNum(r.reported_count), toNum(r.priced_reported_count));
+              return {
+                provider: String(r.provider),
+                model: String(r.model),
+                requests: toNum(r.requests),
+                provider_reported_tokens: toNum(r.provider_reported_tokens),
+                estimated_tokens: toNum(r.estimated_tokens),
+                estimated_cost_inr: mCov.coverage === "complete" ? toInr6(r.est_cost) : null,
+                pricing_coverage: mCov.coverage,
+                unpriced_reported_count: mCov.unpriced,
+                reservation_estimate_inr: toInr6(r.res_est_cost)
+              };
+            }),
+            daily_spend: dailyRes.rows.map((r) => {
+              const dCov = computePricingCoverage(toNum(r.reported_count), toNum(r.priced_reported_count));
+              return {
+                day: toDateStr(r.day),
+                provider_reported_tokens: toNum(r.provider_reported_tokens),
+                estimated_tokens: toNum(r.estimated_tokens),
+                estimated_cost_inr: dCov.coverage === "complete" ? toInr6(r.est_cost) : null,
+                pricing_coverage: dCov.coverage,
+                unpriced_reported_count: dCov.unpriced,
+                reservation_estimate_inr: toInr6(r.res_est_cost)
+              };
+            })
           };
         })
       );
@@ -938,7 +1000,11 @@ export function createObservabilityRepository(run: DbRunner): ObservabilityRepos
         return res.rows.map((r) => {
           const total = toNum(r.total_requests);
           const failed = toNum(r.failed_requests);
-          const hasReported = Boolean(r.has_reported_spend);
+          const cov = computePricingCoverage(
+            toNum(r.reported_count),
+            toNum(r.priced_reported_count)
+          );
+          const isComplete = cov.coverage === "complete";
           const budgetInrNum = toNum(r.budget_inr);
           const reportedSpend = toNum(r.spend_inr_estimated_from_reported);
           const resEstSpend = toNum(r.spend_inr_reservation_estimate);
@@ -954,13 +1020,18 @@ export function createObservabilityRepository(run: DbRunner): ObservabilityRepos
             tokens_used_estimated: toNum(r.tokens_used_estimated),
             tokens_reserved: toNum(r.tokens_reserved),
             budget_inr: budgetInrNum.toFixed(4),
-            spend_inr_estimated_from_reported: hasReported ? reportedSpend.toFixed(6) : null,
+            spend_inr_estimated_from_reported: isComplete ? reportedSpend.toFixed(6) : null,
             spend_inr_reservation_estimate: resEstSpend.toFixed(6),
             spend_inr_reserved: reservedSpend.toFixed(6),
+            pricing_coverage: cov.coverage,
+            priced_reported_count: cov.priced,
+            unpriced_reported_count: cov.unpriced,
             budget_utilization_pct:
-              budgetInrNum > 0
-                ? Math.round(((reportedSpend + resEstSpend + reservedSpend) / budgetInrNum) * 10000) / 100
-                : 0,
+              cov.unpriced > 0
+                ? null
+                : budgetInrNum > 0
+                  ? Math.round(((reportedSpend + resEstSpend + reservedSpend) / budgetInrNum) * 10000) / 100
+                  : 0,
             p50_latency_ms: toNullableNum(r.p50_latency_ms),
             p95_latency_ms: toNullableNum(r.p95_latency_ms)
           };

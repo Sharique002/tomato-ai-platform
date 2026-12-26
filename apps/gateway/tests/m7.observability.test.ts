@@ -754,5 +754,193 @@ describe("M7 gateway tracing, async scheduling, metrics, spend, admin auth & das
     expect(html).not.toContain("sessionStorage");
     expect(html).not.toContain("innerHTML");
     expect(html).not.toContain("cdn.");
+    expect(html).toContain("Partial — some provider usage is unpriced");
+    expect(html).toContain("Unavailable — pricing configuration or usage data missing");
+  });
+
+  it("M7.1 pricing coverage: accurately reports complete, partial, unavailable across team, provider, model, daily, and reservation scopes", async () => {
+    const teamRepo = createInMemoryTeamRepo();
+    const obsRepo = new InMemoryObservabilityRepository();
+
+    const tComplete = await teamRepo.provisionTeam({ name: "fully-priced", rpmLimit: 10, budgetInr: 100, tokenBudget: 10_000 });
+    const tPartial = await teamRepo.provisionTeam({ name: "mixed-pricing", rpmLimit: 10, budgetInr: 100, tokenBudget: 10_000 });
+    const tUnavail = await teamRepo.provisionTeam({ name: "no-pricing", rpmLimit: 10, budgetInr: 100, tokenBudget: 10_000 });
+
+    const day1 = "2026-12-26T10:00:00.000Z";
+    const day2 = "2026-12-27T01:00:00.000Z";
+    const periodStart = "2026-12-01";
+
+    // Scenario A: Fully priced (2 priced entries + separate reservation estimate & reserved)
+    obsRepo.teamBudgets.set(tComplete.teamId, {
+      teamId: tComplete.teamId,
+      teamName: "fully-priced",
+      tokenBudget: 10_000,
+      budgetInr: "100.0000",
+      tokensUsed: 300,
+      estimatedTokensUsed: 40,
+      tokensReserved: 20,
+      spendInr: "1.500000",
+      estimatedSpendInr: "0.200000",
+      spendReservedInr: "0.100000",
+      hasReportedPricing: true,
+      ledgerEntries: [
+        { provider: "groq", model: "openai/gpt-oss-20b", periodStart, createdAt: day1, accountingSource: "provider_reported", totalTokens: 100, estimatedTokens: null, estimatedCostInr: "0.500000", estimatedUsageCostInr: null },
+        { provider: "groq", model: "openai/gpt-oss-20b", periodStart, createdAt: day2, accountingSource: "provider_reported", totalTokens: 200, estimatedTokens: null, estimatedCostInr: "1.000000", estimatedUsageCostInr: null },
+        { provider: "groq", model: "openai/gpt-oss-20b", periodStart, createdAt: day2, accountingSource: "reservation_estimate", totalTokens: null, estimatedTokens: 40, estimatedCostInr: null, estimatedUsageCostInr: "0.200000" }
+      ]
+    });
+
+    // Scenario B + D + E: Provider A (groq) fully priced on day1; Provider B (cloudflare-workers-ai) mixed on day2
+    obsRepo.teamBudgets.set(tPartial.teamId, {
+      teamId: tPartial.teamId,
+      teamName: "mixed-pricing",
+      tokenBudget: 10_000,
+      budgetInr: "100.0000",
+      tokensUsed: 600,
+      estimatedTokensUsed: 50,
+      tokensReserved: 10,
+      spendInr: "2.000000",
+      estimatedSpendInr: "0.250000",
+      spendReservedInr: "0.050000",
+      hasReportedPricing: true,
+      ledgerEntries: [
+        { provider: "groq", model: "openai/gpt-oss-20b", periodStart, createdAt: day1, accountingSource: "provider_reported", totalTokens: 100, estimatedTokens: null, estimatedCostInr: "0.750000", estimatedUsageCostInr: null },
+        { provider: "cloudflare-workers-ai", model: "@cf/zai-org/glm-4.7-flash", periodStart, createdAt: day2, accountingSource: "provider_reported", totalTokens: 200, estimatedTokens: null, estimatedCostInr: "1.250000", estimatedUsageCostInr: null },
+        { provider: "cloudflare-workers-ai", model: "@cf/zai-org/glm-4.7-flash", periodStart, createdAt: day2, accountingSource: "provider_reported", totalTokens: 300, estimatedTokens: null, estimatedCostInr: null, estimatedUsageCostInr: null }
+      ]
+    });
+
+    // Scenario C: No usable pricing
+    obsRepo.teamBudgets.set(tUnavail.teamId, {
+      teamId: tUnavail.teamId,
+      teamName: "no-pricing",
+      tokenBudget: 10_000,
+      budgetInr: "100.0000",
+      tokensUsed: 250,
+      estimatedTokensUsed: 0,
+      tokensReserved: 0,
+      spendInr: "0.000000",
+      estimatedSpendInr: "0.000000",
+      spendReservedInr: "0.000000",
+      hasReportedPricing: false,
+      ledgerEntries: [
+        { provider: "groq", model: "openai/gpt-oss-20b", periodStart, createdAt: day2, accountingSource: "provider_reported", totalTokens: 250, estimatedTokens: null, estimatedCostInr: null, estimatedUsageCostInr: null }
+      ]
+    });
+
+    for (const [teamId, provider, model, ts] of [
+      [tComplete.teamId, "groq", "openai/gpt-oss-20b", day1],
+      [tPartial.teamId, "groq", "openai/gpt-oss-20b", day1],
+      [tPartial.teamId, "cloudflare-workers-ai", "@cf/zai-org/glm-4.7-flash", day2],
+      [tUnavail.teamId, "groq", "openai/gpt-oss-20b", day2]
+    ] as const) {
+      await obsRepo.persistTrace({
+        trace: {
+          id: crypto.randomUUID(),
+          teamId,
+          requestId: `cov-${crypto.randomUUID().slice(0, 6)}`,
+          apiKeyId: null,
+          method: "POST",
+          route: "/v1/chat/completions",
+          statusCode: 200,
+          outcome: "success",
+          environment: "test",
+          serviceVersion: "0.7.1",
+          requestedModel: "auto",
+          resolvedModel: model,
+          provider,
+          routingMode: "team_policy",
+          routingPolicy: "cheapest",
+          fallbackCount: 0,
+          retryCount: 0,
+          cacheStatus: "MISS",
+          isStream: false,
+          isSynthetic: false,
+          latencyMs: 50,
+          providerDurationMs: 40,
+          timeToFirstDataMs: null,
+          promptName: null,
+          promptVersion: null,
+          evalRunId: null,
+          usageAvailable: true,
+          inputTokens: 10,
+          outputTokens: 5,
+          totalTokens: 15,
+          providerMetering: null,
+          accountingOutcome: "completed",
+          errorCode: null,
+          startedAt: ts,
+          completedAt: ts
+        },
+        events: []
+      });
+    }
+
+    const app = createApp({
+      teamRepository: teamRepo,
+      observabilityRepository: obsRepo,
+      clock: () => Date.parse("2026-12-27T02:00:00.000Z")
+    });
+    const env = makeBaseEnv();
+    const qs = "start=2026-12-26T00:00:00.000Z&end=2026-12-27T03:00:00.000Z";
+
+    // Scenario A: complete
+    const bA = ObservabilityBudgetStatusSchema.parse(
+      await (await app.request("/api/observability/budget?period=2026-12-01", { headers: { authorization: `Bearer ${tComplete.apiKey}` } }, env)).json()
+    );
+    expect(bA.pricing_coverage).toBe("complete");
+    expect(bA.spend_inr_estimated_from_reported).toBe("1.500000");
+    expect(bA.spend_inr_reservation_estimate).toBe("0.200000");
+    expect(bA.spend_inr_reserved).toBe("0.100000");
+    expect(bA.spend_utilization_pct).toBe(1.8); // (1.5 + 0.2 + 0.1) / 100 * 100
+
+    // Scenario B + D + E: partial team, groq complete, cf partial, day1 complete, day2 partial
+    const ovB = ObservabilityOverviewSchema.parse(
+      await (await app.request(`/api/observability/overview?${qs}`, { headers: { authorization: `Bearer ${tPartial.apiKey}` } }, env)).json()
+    );
+    expect(ovB.pricing_coverage).toBe("partial");
+    expect(ovB.estimated_spend_inr).toBeNull();
+    expect(ovB.priced_reported_count).toBe(2);
+    expect(ovB.unpriced_reported_count).toBe(1);
+
+    const provsB = (await (await app.request(`/api/observability/providers?${qs}`, { headers: { authorization: `Bearer ${tPartial.apiKey}` } }, env)).json()) as {
+      providers: Array<{ provider: string; pricing_coverage: string; estimated_cost_inr: string | null; unpriced_reported_count: number }>;
+    };
+    const groqB = provsB.providers.find((p) => p.provider === "groq")!;
+    const cfB = provsB.providers.find((p) => p.provider === "cloudflare-workers-ai")!;
+    expect(groqB.pricing_coverage).toBe("complete");
+    expect(groqB.estimated_cost_inr).toBe("0.750000");
+    expect(cfB.pricing_coverage).toBe("partial");
+    expect(cfB.estimated_cost_inr).toBeNull();
+    expect(cfB.unpriced_reported_count).toBe(1);
+
+    const bB = ObservabilityBudgetStatusSchema.parse(
+      await (await app.request("/api/observability/budget?period=2026-12-01", { headers: { authorization: `Bearer ${tPartial.apiKey}` } }, env)).json()
+    );
+    expect(bB.pricing_coverage).toBe("partial");
+    expect(bB.spend_inr_estimated_from_reported).toBeNull();
+    expect(bB.spend_utilization_pct).toBeNull();
+    expect(bB.daily_spend.find((d) => d.day === "2026-12-26")?.pricing_coverage).toBe("complete");
+    expect(bB.daily_spend.find((d) => d.day === "2026-12-26")?.estimated_cost_inr).toBe("0.750000");
+    expect(bB.daily_spend.find((d) => d.day === "2026-12-27")?.pricing_coverage).toBe("partial");
+    expect(bB.daily_spend.find((d) => d.day === "2026-12-27")?.estimated_cost_inr).toBeNull();
+
+    // Scenario C: unavailable
+    const bC = ObservabilityBudgetStatusSchema.parse(
+      await (await app.request("/api/observability/budget?period=2026-12-01", { headers: { authorization: `Bearer ${tUnavail.apiKey}` } }, env)).json()
+    );
+    expect(bC.pricing_coverage).toBe("unavailable");
+    expect(bC.spend_inr_estimated_from_reported).toBeNull();
+    expect(bC.spend_utilization_pct).toBeNull();
+    expect(bC.unpriced_reported_count).toBe(1);
+
+    // Cross-team admin overview must be partial, NEVER claiming complete total
+    const admOv = ObservabilityOverviewSchema.parse(
+      await (await app.request(`/api/admin/observability/overview?${qs}`, { headers: { authorization: `Bearer ${ADMIN_KEY}` } }, env)).json()
+    );
+    expect(admOv.pricing_coverage).toBe("partial");
+    expect(admOv.estimated_spend_inr).toBeNull();
+    expect(admOv.priced_reported_count).toBe(4);
+    expect(admOv.unpriced_reported_count).toBe(2);
   });
 });

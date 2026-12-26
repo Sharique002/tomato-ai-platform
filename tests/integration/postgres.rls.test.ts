@@ -1552,7 +1552,7 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
             [teamA.teamId]
           );
           const planText = plan.rows.map((r) => r["QUERY PLAN"]).join("\n");
-          expect(planText).toContain("idx_request_traces_team_started");
+          expect(planText).toMatch(/Index (Only )?Scan using idx_request_traces_(team_)?started/);
         });
 
         // Pooled connection reuse must not retain Team A context
@@ -1631,5 +1631,272 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
     const adminTraces = await obsRepo.listAdminTraces({ ...filter, teamId: teamB.teamId });
     expect(adminTraces.traces.some((t) => t.id === traceB1Id)).toBe(true);
     expect(adminTraces.traces.every((t) => t.team_id === teamB.teamId)).toBe(true);
+  });
+
+  it("M7.1: revokes PUBLIC EXECUTE on all 5 SECURITY DEFINER admin functions and reports honest complete/partial/unavailable pricing on PG16", async () => {
+    expect(adminDatabaseUrl).toBeTruthy();
+    const teamRepo = createPostgresTeamRepository(appDatabaseUrl!);
+    const obsRepo = createPostgresObservabilityRepository(appDatabaseUrl!);
+    const unprivRole = `m71_unpriv_${crypto.randomUUID().slice(0, 8).replace(/-/g, "")}`;
+    const unprivPwd = `Unpriv_${crypto.randomUUID()}_!9`;
+    const adminClient = new pg.Client({ connectionString: adminDatabaseUrl });
+    await adminClient.connect();
+
+    const adminFns = [
+      { name: "app_admin_observability_overview", call: "SELECT * FROM app_admin_observability_overview(NOW()-interval '1 day', NOW(), NULL, NULL)" },
+      { name: "app_admin_observability_teams", call: "SELECT * FROM app_admin_observability_teams(NOW()-interval '1 day', NOW(), CURRENT_DATE)" },
+      { name: "app_admin_observability_providers", call: "SELECT * FROM app_admin_observability_providers(NOW()-interval '1 day', NOW())" },
+      { name: "app_admin_observability_models", call: "SELECT * FROM app_admin_observability_models(NOW()-interval '1 day', NOW())" },
+      { name: "app_admin_list_traces", call: "SELECT * FROM app_admin_list_traces(NOW()-interval '1 day', NOW())" }
+    ];
+
+    try {
+      // 1. Inspect ACL metadata and has_function_privilege for PUBLIC and tomato_app
+      const aclRes = await adminClient.query<{
+        proname: string;
+        prosecdef: boolean;
+        proacl: string[] | null;
+        public_exec: boolean;
+        tomato_app_exec: boolean;
+      }>(
+        `SELECT p.proname,
+                p.prosecdef,
+                p.proacl::text[],
+                has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec,
+                has_function_privilege('tomato_app', p.oid, 'EXECUTE') AS tomato_app_exec
+           FROM pg_proc p
+           JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = 'public'
+            AND p.proname = ANY($1::text[])
+          ORDER BY p.proname`,
+        [adminFns.map((f) => f.name)]
+      );
+      expect(aclRes.rows).toHaveLength(5);
+      for (const row of aclRes.rows) {
+        expect(row.prosecdef).toBe(true);
+        expect(row.public_exec).toBe(false);
+        expect(row.tomato_app_exec).toBe(true);
+        expect((row.proacl ?? []).some((entry) => entry.startsWith("=X/"))).toBe(false);
+      }
+
+      // 2. Unrelated unprivileged role cannot execute ANY of the 5 functions
+      const ident = adminClient.escapeIdentifier(unprivRole);
+      const lit = adminClient.escapeLiteral(unprivPwd);
+      await adminClient.query(
+        `CREATE ROLE ${ident} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD ${lit}`
+      );
+      const unprivUrl = new URL(appDatabaseUrl!);
+      unprivUrl.username = unprivRole;
+      unprivUrl.password = unprivPwd;
+      const unprivClient = new pg.Client({ connectionString: unprivUrl.toString() });
+      await unprivClient.connect();
+      try {
+        for (const fn of adminFns) {
+          const privCheck = await unprivClient.query<{ can_exec: boolean }>(
+            `SELECT has_function_privilege(current_user, p.oid, 'EXECUTE') AS can_exec
+               FROM pg_proc p
+               JOIN pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = 'public' AND p.proname = $1`,
+            [fn.name]
+          );
+          expect(privCheck.rows[0]?.can_exec).toBe(false);
+          await expect(unprivClient.query(fn.call)).rejects.toMatchObject({ code: "42501" });
+        }
+      } finally {
+        await unprivClient.end();
+        await adminClient.query(`DROP ROLE IF EXISTS ${ident}`);
+      }
+
+      // 3. Gateway admin route still works with valid TOMATO_ADMIN_API_KEY and rejects invalid/missing
+      const adminSecret = "adm_pg_integration_secret_0123456789";
+      const app = createApp({
+        teamRepository: teamRepo,
+        observabilityRepository: obsRepo
+      });
+      const gwEnv = {
+        ENVIRONMENT: "test",
+        SERVICE_VERSION: "0.7.1",
+        DATABASE_URL: appDatabaseUrl!,
+        TOMATO_ADMIN_API_KEY: adminSecret
+      };
+      expect((await app.request("/api/admin/observability/overview", {}, gwEnv)).status).toBe(401);
+      expect(
+        (await app.request("/api/admin/observability/overview", { headers: { authorization: "Bearer bad" } }, gwEnv)).status
+      ).toBe(401);
+      expect(
+        (await app.request("/api/admin/observability/overview", { headers: { authorization: `Bearer ${adminSecret}` } }, gwEnv)).status
+      ).toBe(200);
+
+      // 4. Real PG16 pricing completeness scenarios (A: complete, B/D/E: mixed/partial, C: unavailable, F: reservations)
+      const tComp = await teamRepo.provisionTeam({ name: "pg-m71-complete", rpmLimit: 60, budgetInr: 100, tokenBudget: 50_000 });
+      const tMix = await teamRepo.provisionTeam({ name: "pg-m71-mixed", rpmLimit: 60, budgetInr: 100, tokenBudget: 50_000 });
+      const tNone = await teamRepo.provisionTeam({ name: "pg-m71-none", rpmLimit: 60, budgetInr: 100, tokenBudget: 50_000 });
+      createdTeamIds.push(tComp.teamId, tMix.teamId, tNone.teamId);
+      const periodStart = getUtcMonthPeriodStart();
+      const t0 = Date.now() - 120_000;
+      const startIso = new Date(t0 - 60_000).toISOString();
+      const endIso = new Date(Date.now() + 60_000).toISOString();
+
+      const insertTrace = (teamId: string, apiKeyId: string, provider: "groq" | "cloudflare-workers-ai", model: string, tsOffset: number) =>
+        obsRepo.persistTrace({
+          trace: {
+            id: crypto.randomUUID(),
+            teamId,
+            requestId: `m71-${crypto.randomUUID().slice(0, 8)}`,
+            apiKeyId,
+            method: "POST",
+            route: "/v1/chat/completions",
+            statusCode: 200,
+            outcome: "success",
+            environment: "test",
+            serviceVersion: "0.7.1",
+            requestedModel: "auto",
+            resolvedModel: model,
+            provider,
+            routingMode: "team_policy",
+            routingPolicy: "cheapest",
+            fallbackCount: 0,
+            retryCount: 0,
+            cacheStatus: "MISS",
+            isStream: false,
+            isSynthetic: false,
+            latencyMs: 50,
+            providerDurationMs: 40,
+            timeToFirstDataMs: null,
+            promptName: null,
+            promptVersion: null,
+            evalRunId: null,
+            usageAvailable: true,
+            inputTokens: 10,
+            outputTokens: 5,
+            totalTokens: 15,
+            providerMetering: null,
+            accountingOutcome: "completed",
+            errorCode: null,
+            startedAt: new Date(t0 + tsOffset).toISOString(),
+            completedAt: new Date(t0 + tsOffset + 50).toISOString()
+          },
+          events: []
+        });
+
+      const addLedger = async (
+        teamId: string,
+        apiKeyId: string,
+        provider: "groq" | "cloudflare-workers-ai",
+        model: string,
+        mode: "priced" | "unpriced" | "reservation_estimate"
+      ) => {
+        const res = await teamRepo.reserveTeamBudget({
+          teamId,
+          apiKeyId,
+          requestId: `m71-l-${crypto.randomUUID().slice(0, 8)}`,
+          stream: false,
+          reserveTokens: 50,
+          reserveCostInr: mode === "unpriced" ? "0.000000" : "0.500000",
+          enforceInr: mode === "priced",
+          pricingSource: mode === "unpriced" ? undefined : "pg-m71-fixture",
+          pricingEffectiveDate: mode === "unpriced" ? undefined : "2026-12-27",
+          exchangeRateUsdToInr: mode === "unpriced" ? undefined : "84.0000"
+        });
+        if (!res.allowed) throw new Error("expected reservation allowed");
+        if (mode === "reservation_estimate") {
+          await teamRepo.settleUsage({
+            teamId,
+            ledgerId: res.ledgerId,
+            outcome: "completed_usage_unavailable",
+            provider,
+            model,
+            unavailableEstimateTokens: 50,
+            unavailableEstimateCostInr: "0.200000"
+          });
+        } else {
+          await teamRepo.settleUsage({
+            teamId,
+            ledgerId: res.ledgerId,
+            outcome: "completed",
+            provider,
+            model,
+            inputTokens: 10,
+            outputTokens: 5,
+            totalTokens: 15,
+            estimatedCostInr: mode === "priced" ? "0.250000" : undefined,
+            pricingSource: mode === "priced" ? "pg-m71-fixture" : undefined,
+            pricingEffectiveDate: mode === "priced" ? "2026-12-27" : undefined,
+            exchangeRateUsdToInr: mode === "priced" ? "84.0000" : undefined
+          });
+        }
+      };
+
+      // Team Complete: 2 priced groq + 1 separate reservation_estimate
+      await insertTrace(tComp.teamId, tComp.apiKeyId, "groq", "openai/gpt-oss-20b", 100);
+      await addLedger(tComp.teamId, tComp.apiKeyId, "groq", "openai/gpt-oss-20b", "priced");
+      await addLedger(tComp.teamId, tComp.apiKeyId, "groq", "openai/gpt-oss-20b", "priced");
+      await addLedger(tComp.teamId, tComp.apiKeyId, "groq", "openai/gpt-oss-20b", "reservation_estimate");
+
+      // Team Mixed: groq priced (complete), cloudflare priced + unpriced (partial)
+      await insertTrace(tMix.teamId, tMix.apiKeyId, "groq", "openai/gpt-oss-20b", 200);
+      await insertTrace(tMix.teamId, tMix.apiKeyId, "cloudflare-workers-ai", "@cf/zai-org/glm-4.7-flash", 300);
+      await addLedger(tMix.teamId, tMix.apiKeyId, "groq", "openai/gpt-oss-20b", "priced");
+      await addLedger(tMix.teamId, tMix.apiKeyId, "cloudflare-workers-ai", "@cf/zai-org/glm-4.7-flash", "priced");
+      await addLedger(tMix.teamId, tMix.apiKeyId, "cloudflare-workers-ai", "@cf/zai-org/glm-4.7-flash", "unpriced");
+
+      // Team Unavailable: only unpriced provider_reported entry
+      await insertTrace(tNone.teamId, tNone.apiKeyId, "groq", "openai/gpt-oss-20b", 400);
+      await addLedger(tNone.teamId, tNone.apiKeyId, "groq", "openai/gpt-oss-20b", "unpriced");
+
+      const filter = { startIso, endIso };
+      const ovComp = await obsRepo.getTeamOverview(tComp.teamId, filter);
+      expect(ovComp.pricing_coverage).toBe("complete");
+      expect(ovComp.estimated_spend_inr).toBe("0.500000");
+      expect(ovComp.priced_reported_count).toBe(2);
+      expect(ovComp.unpriced_reported_count).toBe(0);
+
+      const budComp = await obsRepo.getTeamBudgetStatus(tComp.teamId, periodStart);
+      expect(budComp?.pricing_coverage).toBe("complete");
+      expect(budComp?.spend_inr_estimated_from_reported).toBe("0.500000");
+      expect(budComp?.spend_inr_reservation_estimate).toBe("0.200000");
+      expect(budComp?.spend_utilization_pct).toBe(0.7); // (0.50 + 0.20) / 100 * 100
+
+      const ovMix = await obsRepo.getTeamOverview(tMix.teamId, filter);
+      expect(ovMix.pricing_coverage).toBe("partial");
+      expect(ovMix.estimated_spend_inr).toBeNull();
+      expect(ovMix.priced_reported_count).toBe(2);
+      expect(ovMix.unpriced_reported_count).toBe(1);
+
+      const provMix = await obsRepo.getTeamProviders(tMix.teamId, filter);
+      expect(provMix.find((p) => p.provider === "groq")?.pricing_coverage).toBe("complete");
+      expect(provMix.find((p) => p.provider === "groq")?.estimated_cost_inr).toBe("0.250000");
+      expect(provMix.find((p) => p.provider === "cloudflare-workers-ai")?.pricing_coverage).toBe("partial");
+      expect(provMix.find((p) => p.provider === "cloudflare-workers-ai")?.estimated_cost_inr).toBeNull();
+
+      const budMix = await obsRepo.getTeamBudgetStatus(tMix.teamId, periodStart);
+      expect(budMix?.pricing_coverage).toBe("partial");
+      expect(budMix?.spend_inr_estimated_from_reported).toBeNull();
+      expect(budMix?.spend_utilization_pct).toBeNull();
+      expect(budMix?.by_provider.find((p) => p.provider === "groq")?.pricing_coverage).toBe("complete");
+      expect(budMix?.by_provider.find((p) => p.provider === "cloudflare-workers-ai")?.pricing_coverage).toBe("partial");
+      expect(budMix?.daily_spend[0]?.pricing_coverage).toBe("partial");
+      expect(budMix?.daily_spend[0]?.estimated_cost_inr).toBeNull();
+
+      const budNone = await obsRepo.getTeamBudgetStatus(tNone.teamId, periodStart);
+      expect(budNone?.pricing_coverage).toBe("unavailable");
+      expect(budNone?.spend_inr_estimated_from_reported).toBeNull();
+      expect(budNone?.spend_utilization_pct).toBeNull();
+
+      // Admin SQL functions via restricted tomato_app reflect honest partial coverage too
+      const admOv = await obsRepo.getAdminOverview(filter);
+      expect(admOv.pricing_coverage).toBe("partial");
+      expect(admOv.estimated_spend_inr).toBeNull();
+      const admTeams = await obsRepo.getAdminTeams(periodStart, filter);
+      expect(admTeams.find((t) => t.team_id === tComp.teamId)?.pricing_coverage).toBe("complete");
+      expect(admTeams.find((t) => t.team_id === tComp.teamId)?.spend_inr_estimated_from_reported).toBe("0.500000");
+      expect(admTeams.find((t) => t.team_id === tMix.teamId)?.pricing_coverage).toBe("partial");
+      expect(admTeams.find((t) => t.team_id === tMix.teamId)?.spend_inr_estimated_from_reported).toBeNull();
+      expect(admTeams.find((t) => t.team_id === tNone.teamId)?.pricing_coverage).toBe("unavailable");
+      expect(admTeams.find((t) => t.team_id === tNone.teamId)?.spend_inr_estimated_from_reported).toBeNull();
+    } finally {
+      await adminClient.query(`DROP ROLE IF EXISTS ${adminClient.escapeIdentifier(unprivRole)}`).catch(() => {});
+      await adminClient.end();
+    }
   });
 });

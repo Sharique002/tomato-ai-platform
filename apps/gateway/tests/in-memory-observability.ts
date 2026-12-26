@@ -5,6 +5,7 @@ import type {
   ObservabilityOverview,
   ObservabilityProviderMetric,
   ObservabilityTimeseriesPoint,
+  PricingCoverage,
   RequestTraceSummary,
   TraceEvent
 } from "@tomato-ai/contracts";
@@ -30,6 +31,18 @@ function percentile(values: readonly number[], p: number): number | null {
 function pct(part: number, total: number): number {
   if (total <= 0) return 0;
   return Math.round((part / total) * 10000) / 100;
+}
+
+function pricingCoverage(
+  reportedCount: number,
+  pricedReportedCount: number
+): { coverage: PricingCoverage; priced: number; unpriced: number } {
+  const reported = Math.max(0, reportedCount);
+  const priced = Math.max(0, Math.min(pricedReportedCount, reported));
+  const unpriced = reported - priced;
+  const coverage: PricingCoverage =
+    priced === 0 ? "unavailable" : priced === reported ? "complete" : "partial";
+  return { coverage, priced, unpriced };
 }
 
 export interface InMemoryTeamBudgetFixture {
@@ -173,7 +186,8 @@ export class InMemoryObservabilityRepository implements ObservabilityRepository 
       statusDist[k] = (statusDist[k] ?? 0) + 1;
     }
 
-    let hasEst = false;
+    let reportedCnt = 0;
+    let pricedCnt = 0;
     let estSum = 0;
     const startMs = Date.parse(filter.startIso);
     const endMs = Date.parse(filter.endIso);
@@ -184,12 +198,17 @@ export class InMemoryObservabilityRepository implements ObservabilityRepository 
         if (ts < startMs || ts > endMs) continue;
         if (filter.provider && e.provider !== filter.provider) continue;
         if (filter.model && e.model !== filter.model) continue;
-        if (e.accountingSource === "provider_reported" && e.estimatedCostInr !== null) {
-          hasEst = true;
-          estSum += Number(e.estimatedCostInr);
+        if (e.accountingSource === "provider_reported") {
+          reportedCnt += 1;
+          if (e.estimatedCostInr !== null) {
+            pricedCnt += 1;
+            estSum += Number(e.estimatedCostInr);
+          }
         }
       }
     }
+    const cov = pricingCoverage(reportedCnt, pricedCnt);
+    const isComplete = cov.coverage === "complete";
 
     const windowMinutes = Math.max(1, (endMs - startMs) / 60_000);
     return {
@@ -220,8 +239,11 @@ export class InMemoryObservabilityRepository implements ObservabilityRepository 
       output_tokens: rows.reduce((s, r) => s + (r.usage_available ? (r.output_tokens ?? 0) : 0), 0),
       total_tokens: rows.reduce((s, r) => s + (r.usage_available ? (r.total_tokens ?? 0) : 0), 0),
       status_distribution: statusDist,
-      estimated_spend_inr: hasEst ? estSum.toFixed(6) : null,
-      cost_is_estimate: hasEst,
+      estimated_spend_inr: isComplete ? estSum.toFixed(6) : null,
+      cost_is_estimate: isComplete,
+      pricing_coverage: cov.coverage,
+      priced_reported_count: cov.priced,
+      unpriced_reported_count: cov.unpriced,
       consistency: "eventually_consistent_async"
     };
   }
@@ -248,7 +270,8 @@ export class InMemoryObservabilityRepository implements ObservabilityRepository 
       const ok = items.filter((r) => r.outcome === "success").length;
       const failed = total - ok;
       const latencies = items.map((r) => r.latency_ms);
-      let hasEst = false;
+      let reportedCnt = 0;
+      let pricedCnt = 0;
       let estCost = 0;
       for (const b of this.teamBudgets.values()) {
         if (teamId !== null && b.teamId !== teamId) continue;
@@ -257,12 +280,17 @@ export class InMemoryObservabilityRepository implements ObservabilityRepository 
           if (ts < startMs || ts > endMs) continue;
           if (e.provider !== provider) continue;
           if (byModel && e.model !== model) continue;
-          if (e.accountingSource === "provider_reported" && e.estimatedCostInr !== null) {
-            hasEst = true;
-            estCost += Number(e.estimatedCostInr);
+          if (e.accountingSource === "provider_reported") {
+            reportedCnt += 1;
+            if (e.estimatedCostInr !== null) {
+              pricedCnt += 1;
+              estCost += Number(e.estimatedCostInr);
+            }
           }
         }
       }
+      const cov = pricingCoverage(reportedCnt, pricedCnt);
+      const isComplete = cov.coverage === "complete";
       return {
         provider: provider!,
         ...(byModel ? { model: model! } : {}),
@@ -281,8 +309,11 @@ export class InMemoryObservabilityRepository implements ObservabilityRepository 
         input_tokens: items.reduce((s, r) => s + (r.usage_available ? (r.input_tokens ?? 0) : 0), 0),
         output_tokens: items.reduce((s, r) => s + (r.usage_available ? (r.output_tokens ?? 0) : 0), 0),
         total_tokens: items.reduce((s, r) => s + (r.usage_available ? (r.total_tokens ?? 0) : 0), 0),
-        estimated_cost_inr: hasEst ? estCost.toFixed(6) : null,
-        cost_is_estimate: hasEst
+        estimated_cost_inr: isComplete ? estCost.toFixed(6) : null,
+        cost_is_estimate: isComplete,
+        pricing_coverage: cov.coverage,
+        priced_reported_count: cov.priced,
+        unpriced_reported_count: cov.unpriced
       };
     });
   }
@@ -349,22 +380,25 @@ export class InMemoryObservabilityRepository implements ObservabilityRepository 
     if (!b) return null;
     const periodStart = periodStartInput ?? currentUtcPeriodStart();
     const entries = (b.ledgerEntries ?? []).filter((e) => e.periodStart === periodStart);
-    const hasReported = b.hasReportedPricing || entries.some((e) => e.accountingSource === "provider_reported" && e.estimatedCostInr !== null);
+    let teamRep = 0;
+    let teamPriced = 0;
     const budgetInrNum = Number(b.budgetInr);
     const spendNum = Number(b.spendInr);
     const estSpendNum = Number(b.estimatedSpendInr);
     const resSpendNum = Number(b.spendReservedInr);
 
-    const byProviderMap = new Map<string, { requests: number; rep: number; est: number; hasCost: boolean; cost: number; resCost: number }>();
-    const byModelMap = new Map<string, { provider: string; model: string; requests: number; rep: number; est: number; hasCost: boolean; cost: number; resCost: number }>();
-    const dailyMap = new Map<string, { rep: number; est: number; hasCost: boolean; cost: number; resCost: number }>();
+    const byProviderMap = new Map<string, { requests: number; rep: number; repCnt: number; pricedCnt: number; est: number; cost: number; resCost: number }>();
+    const byModelMap = new Map<string, { provider: string; model: string; requests: number; rep: number; repCnt: number; pricedCnt: number; est: number; cost: number; resCost: number }>();
+    const dailyMap = new Map<string, { rep: number; repCnt: number; pricedCnt: number; est: number; cost: number; resCost: number }>();
 
     for (const e of entries) {
-      const p = byProviderMap.get(e.provider) ?? { requests: 0, rep: 0, est: 0, hasCost: false, cost: 0, resCost: 0 };
+      const p = byProviderMap.get(e.provider) ?? { requests: 0, rep: 0, repCnt: 0, pricedCnt: 0, est: 0, cost: 0, resCost: 0 };
       p.requests += 1;
       if (e.accountingSource === "provider_reported") {
+        teamRep += 1;
+        p.repCnt += 1;
         p.rep += e.totalTokens ?? 0;
-        if (e.estimatedCostInr !== null) { p.hasCost = true; p.cost += Number(e.estimatedCostInr); }
+        if (e.estimatedCostInr !== null) { teamPriced += 1; p.pricedCnt += 1; p.cost += Number(e.estimatedCostInr); }
       } else if (e.accountingSource === "reservation_estimate") {
         p.est += e.estimatedTokens ?? 0;
         p.resCost += Number(e.estimatedUsageCostInr ?? 0);
@@ -372,11 +406,12 @@ export class InMemoryObservabilityRepository implements ObservabilityRepository 
       byProviderMap.set(e.provider, p);
 
       const mk = `${e.provider}|${e.model}`;
-      const m = byModelMap.get(mk) ?? { provider: e.provider, model: e.model, requests: 0, rep: 0, est: 0, hasCost: false, cost: 0, resCost: 0 };
+      const m = byModelMap.get(mk) ?? { provider: e.provider, model: e.model, requests: 0, rep: 0, repCnt: 0, pricedCnt: 0, est: 0, cost: 0, resCost: 0 };
       m.requests += 1;
       if (e.accountingSource === "provider_reported") {
+        m.repCnt += 1;
         m.rep += e.totalTokens ?? 0;
-        if (e.estimatedCostInr !== null) { m.hasCost = true; m.cost += Number(e.estimatedCostInr); }
+        if (e.estimatedCostInr !== null) { m.pricedCnt += 1; m.cost += Number(e.estimatedCostInr); }
       } else if (e.accountingSource === "reservation_estimate") {
         m.est += e.estimatedTokens ?? 0;
         m.resCost += Number(e.estimatedUsageCostInr ?? 0);
@@ -384,16 +419,23 @@ export class InMemoryObservabilityRepository implements ObservabilityRepository 
       byModelMap.set(mk, m);
 
       const day = e.createdAt.slice(0, 10);
-      const d = dailyMap.get(day) ?? { rep: 0, est: 0, hasCost: false, cost: 0, resCost: 0 };
+      const d = dailyMap.get(day) ?? { rep: 0, repCnt: 0, pricedCnt: 0, est: 0, cost: 0, resCost: 0 };
       if (e.accountingSource === "provider_reported") {
+        d.repCnt += 1;
         d.rep += e.totalTokens ?? 0;
-        if (e.estimatedCostInr !== null) { d.hasCost = true; d.cost += Number(e.estimatedCostInr); }
+        if (e.estimatedCostInr !== null) { d.pricedCnt += 1; d.cost += Number(e.estimatedCostInr); }
       } else if (e.accountingSource === "reservation_estimate") {
         d.est += e.estimatedTokens ?? 0;
         d.resCost += Number(e.estimatedUsageCostInr ?? 0);
       }
       dailyMap.set(day, d);
     }
+
+    const teamCov =
+      entries.length === 0 && b.hasReportedPricing
+        ? pricingCoverage(1, 1)
+        : pricingCoverage(teamRep, teamPriced);
+    const isComplete = teamCov.coverage === "complete";
 
     return {
       team_id: b.teamId,
@@ -407,39 +449,59 @@ export class InMemoryObservabilityRepository implements ObservabilityRepository 
           ? Math.round(((b.tokensUsed + b.estimatedTokensUsed + b.tokensReserved) / b.tokenBudget) * 10000) / 100
           : 0,
       budget_inr: budgetInrNum.toFixed(4),
-      spend_inr_estimated_from_reported: hasReported ? spendNum.toFixed(6) : null,
+      spend_inr_estimated_from_reported: isComplete ? spendNum.toFixed(6) : null,
       spend_inr_reservation_estimate: estSpendNum.toFixed(6),
       spend_inr_reserved: resSpendNum.toFixed(6),
       spend_utilization_pct:
-        budgetInrNum > 0
-          ? Math.round(((spendNum + estSpendNum + resSpendNum) / budgetInrNum) * 10000) / 100
-          : 0,
-      pricing_available: hasReported,
+        teamCov.unpriced > 0
+          ? null
+          : budgetInrNum > 0
+            ? Math.round(((spendNum + estSpendNum + resSpendNum) / budgetInrNum) * 10000) / 100
+            : 0,
+      pricing_available: isComplete,
+      pricing_coverage: teamCov.coverage,
+      priced_reported_count: teamCov.priced,
+      unpriced_reported_count: teamCov.unpriced,
       cost_is_estimate: true,
-      by_provider: [...byProviderMap.entries()].map(([provider, v]) => ({
-        provider,
-        requests: v.requests,
-        provider_reported_tokens: v.rep,
-        estimated_tokens: v.est,
-        estimated_cost_inr: v.hasCost ? v.cost.toFixed(6) : null,
-        reservation_estimate_inr: v.resCost.toFixed(6)
-      })),
-      by_model: [...byModelMap.values()].map((v) => ({
-        provider: v.provider,
-        model: v.model,
-        requests: v.requests,
-        provider_reported_tokens: v.rep,
-        estimated_tokens: v.est,
-        estimated_cost_inr: v.hasCost ? v.cost.toFixed(6) : null,
-        reservation_estimate_inr: v.resCost.toFixed(6)
-      })),
-      daily_spend: [...dailyMap.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([day, v]) => ({
-        day,
-        provider_reported_tokens: v.rep,
-        estimated_tokens: v.est,
-        estimated_cost_inr: v.hasCost ? v.cost.toFixed(6) : null,
-        reservation_estimate_inr: v.resCost.toFixed(6)
-      }))
+      by_provider: [...byProviderMap.entries()].map(([provider, v]) => {
+        const pCov = pricingCoverage(v.repCnt, v.pricedCnt);
+        return {
+          provider,
+          requests: v.requests,
+          provider_reported_tokens: v.rep,
+          estimated_tokens: v.est,
+          estimated_cost_inr: pCov.coverage === "complete" ? v.cost.toFixed(6) : null,
+          pricing_coverage: pCov.coverage,
+          unpriced_reported_count: pCov.unpriced,
+          reservation_estimate_inr: v.resCost.toFixed(6)
+        };
+      }),
+      by_model: [...byModelMap.values()].map((v) => {
+        const mCov = pricingCoverage(v.repCnt, v.pricedCnt);
+        return {
+          provider: v.provider,
+          model: v.model,
+          requests: v.requests,
+          provider_reported_tokens: v.rep,
+          estimated_tokens: v.est,
+          estimated_cost_inr: mCov.coverage === "complete" ? v.cost.toFixed(6) : null,
+          pricing_coverage: mCov.coverage,
+          unpriced_reported_count: mCov.unpriced,
+          reservation_estimate_inr: v.resCost.toFixed(6)
+        };
+      }),
+      daily_spend: [...dailyMap.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([day, v]) => {
+        const dCov = pricingCoverage(v.repCnt, v.pricedCnt);
+        return {
+          day,
+          provider_reported_tokens: v.rep,
+          estimated_tokens: v.est,
+          estimated_cost_inr: dCov.coverage === "complete" ? v.cost.toFixed(6) : null,
+          pricing_coverage: dCov.coverage,
+          unpriced_reported_count: dCov.unpriced,
+          reservation_estimate_inr: v.resCost.toFixed(6)
+        };
+      })
     };
   }
 
@@ -479,7 +541,8 @@ export class InMemoryObservabilityRepository implements ObservabilityRepository 
     return this.computeOverview(this.filterTraces(null, filter), null, filter);
   }
 
-  async getAdminTeams(_periodStart?: string, filter?: ObservabilityFilter): Promise<AdminTeamMetric[]> {
+  async getAdminTeams(periodStartInput?: string, filter?: ObservabilityFilter): Promise<AdminTeamMetric[]> {
+    const periodStart = periodStartInput ?? currentUtcPeriodStart();
     const effFilter: ObservabilityFilter = filter ?? {
       startIso: new Date(Date.now() - 30 * 86_400_000).toISOString(),
       endIso: new Date().toISOString()
@@ -490,6 +553,20 @@ export class InMemoryObservabilityRepository implements ObservabilityRepository 
       const total = items.length;
       const failed = items.filter((t) => t.outcome !== "success").length;
       const lats = items.map((t) => t.latency_ms);
+      const entries = (b.ledgerEntries ?? []).filter((e) => e.periodStart === periodStart);
+      let repCnt = 0;
+      let pricedCnt = 0;
+      for (const e of entries) {
+        if (e.accountingSource === "provider_reported") {
+          repCnt += 1;
+          if (e.estimatedCostInr !== null) pricedCnt += 1;
+        }
+      }
+      const cov =
+        entries.length === 0 && b.hasReportedPricing
+          ? pricingCoverage(1, 1)
+          : pricingCoverage(repCnt, pricedCnt);
+      const isComplete = cov.coverage === "complete";
       const budgetInrNum = Number(b.budgetInr);
       const spendNum = Number(b.spendInr);
       const estSpendNum = Number(b.estimatedSpendInr);
@@ -505,13 +582,18 @@ export class InMemoryObservabilityRepository implements ObservabilityRepository 
         tokens_used_estimated: b.estimatedTokensUsed,
         tokens_reserved: b.tokensReserved,
         budget_inr: budgetInrNum.toFixed(4),
-        spend_inr_estimated_from_reported: b.hasReportedPricing ? spendNum.toFixed(6) : null,
+        spend_inr_estimated_from_reported: isComplete ? spendNum.toFixed(6) : null,
         spend_inr_reservation_estimate: estSpendNum.toFixed(6),
         spend_inr_reserved: resSpendNum.toFixed(6),
+        pricing_coverage: cov.coverage,
+        priced_reported_count: cov.priced,
+        unpriced_reported_count: cov.unpriced,
         budget_utilization_pct:
-          budgetInrNum > 0
-            ? Math.round(((spendNum + estSpendNum + resSpendNum) / budgetInrNum) * 10000) / 100
-            : 0,
+          cov.unpriced > 0
+            ? null
+            : budgetInrNum > 0
+              ? Math.round(((spendNum + estSpendNum + resSpendNum) / budgetInrNum) * 10000) / 100
+              : 0,
         p50_latency_ms: percentile(lats, 0.5),
         p95_latency_ms: percentile(lats, 0.95)
       };

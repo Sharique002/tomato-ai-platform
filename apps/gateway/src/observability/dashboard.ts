@@ -279,9 +279,23 @@ export function renderObservabilityDashboardHtml(): string {
     return Number(v).toFixed(1) + " ms";
   }
 
-  function formatInr(v, isUnavailableLabel) {
-    if (v === null || v === undefined) return isUnavailableLabel || "unavailable (no pricing)";
-    return "INR " + Number(v).toFixed(4);
+  function formatInrCoverage(value, coverage, unpricedCount) {
+    if (coverage === "complete" && value !== null && value !== undefined) {
+      return "INR " + Number(value).toFixed(4);
+    }
+    if (coverage === "partial") {
+      const suffix = unpricedCount ? " (" + unpricedCount + " unpriced)" : "";
+      return "Partial — some provider usage is unpriced" + suffix;
+    }
+    return "Unavailable — pricing configuration or usage data missing";
+  }
+
+  function formatCoverageSub(coverage, unpricedCount) {
+    if (coverage === "complete") return "Estimate from configured rates (complete)";
+    if (coverage === "partial") {
+      return "Partial — some provider usage is unpriced" + (unpricedCount ? " (" + unpricedCount + ")" : "");
+    }
+    return "Unavailable — pricing configuration or usage data missing";
   }
 
   function buildQuery() {
@@ -324,7 +338,7 @@ export function renderObservabilityDashboardHtml(): string {
       ["Avg TTFD (Stream)", formatMs(overview.avg_ttfd_ms), "Retry: " + overview.retry_rate_pct.toFixed(1) + "% · Fallback: " + overview.fallback_rate_pct.toFixed(1) + "%"],
       ["Cache Hit Rate", overview.cache_hit_rate_pct.toFixed(1) + "%", "H:" + overview.cache_hits + " M:" + overview.cache_misses + " B:" + overview.cache_bypasses],
       ["Tokens (Reported)", formatNum(overview.total_tokens), "In:" + formatNum(overview.input_tokens) + " Out:" + formatNum(overview.output_tokens)],
-      ["Est. Spend (Reported)", formatInr(overview.estimated_spend_inr, "unavailable"), overview.cost_is_estimate ? "Estimate from configured rates" : "Pricing unavailable"]
+      ["Est. Spend (Reported)", overview.pricing_coverage === "complete" ? formatInrCoverage(overview.estimated_spend_inr, "complete") : (overview.pricing_coverage === "partial" ? "Partial" : "Unavailable"), formatCoverageSub(overview.pricing_coverage, overview.unpriced_reported_count)]
     ];
     for (const [label, value, sub] of items) {
       const card = el("div", "card");
@@ -454,11 +468,14 @@ export function renderObservabilityDashboardHtml(): string {
     const makeBarCard = (title, pct, lines) => {
       const card = el("div", "card");
       card.appendChild(el("div", "kpi-label", title));
-      card.appendChild(el("div", "kpi-value", pct.toFixed(1) + "%"));
+      const hasPct = pct !== null && pct !== undefined;
+      card.appendChild(el("div", "kpi-value", hasPct ? pct.toFixed(1) + "%" : "Incomplete"));
       const track = el("div", "bar-track");
-      const fill = el("div", "bar-fill" + (pct >= 90 ? " danger" : pct >= 70 ? " warn" : ""));
-      fill.style.width = Math.min(100, Math.max(0, pct)).toFixed(1) + "%";
-      track.appendChild(fill);
+      if (hasPct) {
+        const fill = el("div", "bar-fill" + (pct >= 90 ? " danger" : pct >= 70 ? " warn" : ""));
+        fill.style.width = Math.min(100, Math.max(0, pct)).toFixed(1) + "%";
+        track.appendChild(fill);
+      }
       card.appendChild(track);
       for (const line of lines) card.appendChild(el("div", "kpi-sub", line));
       return card;
@@ -472,7 +489,8 @@ export function renderObservabilityDashboardHtml(): string {
     ]));
     cards.appendChild(makeBarCard("Monthly INR Spend Budget (Estimates)", b.spend_utilization_pct, [
       "Budget: INR " + Number(b.budget_inr).toFixed(2),
-      "Est. from reported usage: " + formatInr(b.spend_inr_estimated_from_reported, "unavailable (pricing not configured)"),
+      "Pricing coverage: " + b.pricing_coverage + " (" + b.priced_reported_count + " priced / " + b.unpriced_reported_count + " unpriced)",
+      "Est. from reported usage: " + formatInrCoverage(b.spend_inr_estimated_from_reported, b.pricing_coverage, b.unpriced_reported_count),
       "Reservation estimate: INR " + Number(b.spend_inr_reservation_estimate).toFixed(4),
       "Currently reserved: INR " + Number(b.spend_inr_reserved).toFixed(4)
     ]));
@@ -542,8 +560,9 @@ export function renderObservabilityDashboardHtml(): string {
           { label: "Requests", key: "total_requests", render: (r) => formatNum(r.total_requests) },
           { label: "Err %", key: "error_rate_pct", render: (r) => r.error_rate_pct.toFixed(1) + "%" },
           { label: "Tokens (Reported / Est)", key: "tokens_used_provider_reported", render: (r) => formatNum(r.tokens_used_provider_reported) + " / " + formatNum(r.tokens_used_estimated) },
-          { label: "Est. Spend", key: "spend_inr_estimated_from_reported", render: (r) => formatInr(r.spend_inr_estimated_from_reported, "unavailable") },
-          { label: "Budget Util", key: "budget_utilization_pct", render: (r) => r.budget_utilization_pct.toFixed(1) + "%" },
+          { label: "Est. Spend", key: "spend_inr_estimated_from_reported", render: (r) => formatInrCoverage(r.spend_inr_estimated_from_reported, r.pricing_coverage, r.unpriced_reported_count) },
+          { label: "Coverage", key: "pricing_coverage" },
+          { label: "Budget Util", key: "budget_utilization_pct", render: (r) => r.budget_utilization_pct === null || r.budget_utilization_pct === undefined ? "Incomplete" : (r.budget_utilization_pct.toFixed(1) + "%") },
           { label: "P50 / P95", key: "p50_latency_ms", render: (r) => formatMs(r.p50_latency_ms) + " / " + formatMs(r.p95_latency_ms) }
         ], teams.teams || []);
         renderProviderAndModelTables(providers.providers || [], models.models || []);
@@ -580,7 +599,8 @@ export function renderObservabilityDashboardHtml(): string {
       { label: "Fallbacks", key: "fallback_count" },
       { label: "P50 / P95", key: "p50_latency_ms", render: (r) => formatMs(r.p50_latency_ms) + " / " + formatMs(r.p95_latency_ms) },
       { label: "Tokens", key: "total_tokens", render: (r) => formatNum(r.total_tokens) },
-      { label: "Est. Spend", key: "estimated_cost_inr", render: (r) => formatInr(r.estimated_cost_inr, "unavailable") }
+      { label: "Est. Spend", key: "estimated_cost_inr", render: (r) => formatInrCoverage(r.estimated_cost_inr, r.pricing_coverage, r.unpriced_reported_count) },
+      { label: "Coverage", key: "pricing_coverage" }
     ], providers);
     renderTable("modelTable", [
       { label: "Provider", key: "provider" },
@@ -589,7 +609,8 @@ export function renderObservabilityDashboardHtml(): string {
       { label: "Err %", key: "error_rate_pct", render: (r) => r.error_rate_pct.toFixed(1) + "%" },
       { label: "P50 / P95", key: "p50_latency_ms", render: (r) => formatMs(r.p50_latency_ms) + " / " + formatMs(r.p95_latency_ms) },
       { label: "Tokens", key: "total_tokens", render: (r) => formatNum(r.total_tokens) },
-      { label: "Est. Spend", key: "estimated_cost_inr", render: (r) => formatInr(r.estimated_cost_inr, "unavailable") }
+      { label: "Est. Spend", key: "estimated_cost_inr", render: (r) => formatInrCoverage(r.estimated_cost_inr, r.pricing_coverage, r.unpriced_reported_count) },
+      { label: "Coverage", key: "pricing_coverage" }
     ], models);
   }
 

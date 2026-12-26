@@ -119,11 +119,17 @@ try {
     "SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND p.proname = 'app_admin_observability_overview'"
   );
   if (fnCheck.rowCount && fnCheck.rowCount > 0) {
-    await client.query(`GRANT EXECUTE ON FUNCTION app_admin_observability_overview(TIMESTAMPTZ, TIMESTAMPTZ, TEXT, TEXT) TO ${ident}`);
-    await client.query(`GRANT EXECUTE ON FUNCTION app_admin_observability_teams(TIMESTAMPTZ, TIMESTAMPTZ, DATE) TO ${ident}`);
-    await client.query(`GRANT EXECUTE ON FUNCTION app_admin_observability_providers(TIMESTAMPTZ, TIMESTAMPTZ) TO ${ident}`);
-    await client.query(`GRANT EXECUTE ON FUNCTION app_admin_observability_models(TIMESTAMPTZ, TIMESTAMPTZ) TO ${ident}`);
-    await client.query(`GRANT EXECUTE ON FUNCTION app_admin_list_traces(TIMESTAMPTZ, TIMESTAMPTZ, TEXT, TEXT, TEXT, INTEGER, TEXT, UUID, TIMESTAMPTZ, UUID, INTEGER) TO ${ident}`);
+    const adminFnSignatures = [
+      "app_admin_observability_overview(TIMESTAMPTZ, TIMESTAMPTZ, TEXT, TEXT)",
+      "app_admin_observability_teams(TIMESTAMPTZ, TIMESTAMPTZ, DATE)",
+      "app_admin_observability_providers(TIMESTAMPTZ, TIMESTAMPTZ)",
+      "app_admin_observability_models(TIMESTAMPTZ, TIMESTAMPTZ)",
+      "app_admin_list_traces(TIMESTAMPTZ, TIMESTAMPTZ, TEXT, TEXT, TEXT, INTEGER, TEXT, UUID, TIMESTAMPTZ, UUID, INTEGER)"
+    ];
+    for (const sig of adminFnSignatures) {
+      await client.query(`REVOKE ALL ON FUNCTION ${sig} FROM PUBLIC`);
+      await client.query(`GRANT EXECUTE ON FUNCTION ${sig} TO ${ident}`);
+    }
   }
 
     const verifyRes = await client.query(

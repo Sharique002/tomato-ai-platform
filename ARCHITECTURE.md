@@ -17,7 +17,7 @@
 | **M4** | Tenant-isolated semantic cache | Complete locally & CI green (`38d0a58`, run `51957353698`) |
 | **M5 / M5.1** | PII redaction, blocked topics, nested-field hardening & JSON Schema guardrails | Complete & CI green (`1185cee`, `d5060c2`) |
 | **M6 / M6.1** | Prompt registry, datasets, evaluations, promotion & reliability hardening | Complete & CI green (`4f1ba10` / `51990003779`, `694a2e9` / `52010679562`) |
-| **M7** | Tracing, metrics, dashboard and spend visibility | Implemented & locally verified (unit + PG16 `tomato_app` RLS) |
+| **M7 / M7.1** | Tracing, metrics, dashboard, spend visibility & ACL/cost-accuracy hardening | Complete (`ffe6882` / `52012837143`); M7.1 (`0007` grants + pricing coverage) locally verified |
 | **M8** | Refund-resolution reference agent | Not started |
 
 ## M7 Observability, Tracing, Metrics & Spend Visibility (`0006_observability_tracing.sql`)
@@ -26,7 +26,7 @@
 - **Tables:** `request_traces` and `trace_events`, linked via composite foreign key `(trace_id, team_id)` referencing `request_traces(id, team_id)` so cross-team event insertion is impossible at the database level.
 - **RLS & Append-Only Grants:** Both tables enforce `ENABLE` + `FORCE ROW LEVEL SECURITY` scoped to `app.current_team_id`. `tomato_app` holds `SELECT, INSERT` only — no `UPDATE` or `DELETE` privileges (`42501`).
 - **Indexes:** `idx_request_traces_team_started`, `idx_request_traces_started`, `idx_request_traces_team_provider_started`, `idx_request_traces_team_model_started`, `idx_request_traces_team_request_id`, `idx_request_traces_created_at`, `idx_trace_events_team_trace_seq`.
-- **Platform-Admin Read-Only Functions:** 5 `SECURITY DEFINER` SQL functions (`SET search_path = public, pg_temp`): `app_admin_observability_overview`, `app_admin_observability_teams`, `app_admin_observability_providers`, `app_admin_observability_models`, `app_admin_list_traces`. `tomato_app` remains `NOBYPASSRLS`; it can invoke these only after the gateway verifies `TOMATO_ADMIN_API_KEY` in constant time.
+- **Platform-Admin Read-Only Functions (`0006` + `0007`):** 5 `SECURITY DEFINER` SQL functions (`SET search_path = public, pg_temp`): `app_admin_observability_overview`, `app_admin_observability_teams`, `app_admin_observability_providers`, `app_admin_observability_models`, `app_admin_list_traces`. Migration `0007_m7_admin_function_permissions.sql` and `scripts/db-provision-app-role.mjs` explicitly execute `REVOKE ALL ON FUNCTION ... FROM PUBLIC;` before granting `EXECUTE` strictly to `tomato_app` (`proacl = {tomato=X/tomato,tomato_app=X/tomato}`, `has_function_privilege('public', oid, 'EXECUTE') = false`). The gateway still enforces constant-time `TOMATO_ADMIN_API_KEY` verification before calling them.
   - **Remote Neon caveat:** Locally `tomato` owns these functions with `rolsuper=t, rolbypassrls=t`. On Neon (where standard owners may lack `BYPASSRLS`), provision a dedicated `BYPASSRLS` definer role or separate `ADMIN_DATABASE_URL` so admin cross-team functions do not return empty rows under `FORCE RLS`.
 
 ### Tracing & Async Persistence Pipeline
@@ -39,8 +39,12 @@
 
 ### Metrics, Authoritative Spend & Dashboard
 - All percentiles (`PERCENTILE_CONT(0.5)` / `PERCENTILE_CONT(0.95)`) and aggregates run inside PostgreSQL SQL and exclude `is_synthetic = TRUE`.
-- **Spend visibility** reads strictly from authoritative `teams`, `team_usage_periods`, and `usage_ledger` — never inventing prices, FX rates, or invoices. Reported-usage estimated INR cost (`null` when unpriced), reservation-derived estimated usage (for `completed_usage_unavailable`), and currently reserved spend remain strictly separated.
-- **Dashboard (`GET /dashboard`):** Self-contained zero-dependency HTML/CSS/JS with strict CSP (`default-src 'none'; ...; connect-src 'self'`), `cache-control: no-store`, `x-content-type-options: nosniff`, and safe DOM rendering (`createElement` + `textContent` only). API keys stay strictly in JavaScript page memory via password input (never `localStorage`, `sessionStorage`, cookies, or URLs).
+- **Spend visibility & pricing coverage (M7.1):** Reads strictly from authoritative `teams`, `team_usage_periods`, and `usage_ledger` — never inventing prices, FX rates, or invoices. Every aggregation scope (overview, team, provider, model, daily spend bucket, monthly budget period, and all 4 admin aggregate SQL functions) computes `pricing_coverage`:
+  - `complete`: all `provider_reported` rows in that scope have `estimated_cost_inr IS NOT NULL` → returns estimated INR total and utilization percentage.
+  - `partial`: some `provider_reported` rows are priced and some are unpriced → returns `null` for the complete total and utilization percentage alongside `priced_reported_count` / `unpriced_reported_count`.
+  - `unavailable`: zero `provider_reported` rows have calculated prices → returns `null` (never fabricated `0`).
+  - Reservation-derived estimates (`completed_usage_unavailable`) and outstanding reservations remain strictly separate from provider-reported spend estimates.
+- **Dashboard (`GET /dashboard`):** Self-contained zero-dependency HTML/CSS/JS with strict CSP (`default-src 'none'; ...; connect-src 'self'`), `cache-control: no-store`, `x-content-type-options: nosniff`, and safe DOM rendering (`createElement` + `textContent` only). Explicitly displays `"Partial — some provider usage is unpriced"` and `"Unavailable — pricing configuration or usage data missing"` rather than rendering partial totals or fabricated zeroes. API keys stay strictly in JavaScript page memory via password input (never `localStorage`, `sessionStorage`, cookies, or URLs).
 - **Retention:** Explicit opt-in script `scripts/db-prune-traces.mjs` (`--days 30`, `--dry-run`, `--team-id`) prunes `request_traces` (cascading `trace_events`) without ever touching `usage_ledger` or `team_usage_periods`.
 
 ## Preserved M1–M6.1 Notes

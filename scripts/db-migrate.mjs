@@ -11,7 +11,8 @@ const migrationFiles = [
   "0003_estimated_usage_accounting.sql",
   "0004_semantic_cache.sql",
   "0005_prompt_registry_evaluations.sql",
-  "0006_observability_tracing.sql"
+  "0006_observability_tracing.sql",
+  "0007_m7_admin_function_permissions.sql"
 ];
 
 const connectionString =

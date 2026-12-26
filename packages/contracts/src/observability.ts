@@ -50,6 +50,9 @@ export type TraceEventType = z.infer<typeof TraceEventTypeSchema>;
 export const TraceCacheStatusSchema = z.enum(["HIT", "MISS", "BYPASS"]);
 export type TraceCacheStatus = z.infer<typeof TraceCacheStatusSchema>;
 
+export const PricingCoverageSchema = z.enum(["complete", "partial", "unavailable"]);
+export type PricingCoverage = z.infer<typeof PricingCoverageSchema>;
+
 export const RequestTraceSummarySchema = z.object({
   id: z.string().uuid(),
   team_id: z.string().uuid(),
@@ -132,6 +135,9 @@ export const ObservabilityOverviewSchema = z.object({
   status_distribution: z.record(z.string(), z.number().int().nonnegative()),
   estimated_spend_inr: z.string().nullable(),
   cost_is_estimate: z.boolean(),
+  pricing_coverage: PricingCoverageSchema,
+  priced_reported_count: z.number().int().nonnegative(),
+  unpriced_reported_count: z.number().int().nonnegative(),
   consistency: z.literal("eventually_consistent_async")
 });
 export type ObservabilityOverview = z.infer<typeof ObservabilityOverviewSchema>;
@@ -164,7 +170,10 @@ export const ObservabilityProviderMetricSchema = z.object({
   output_tokens: z.number().int().nonnegative(),
   total_tokens: z.number().int().nonnegative(),
   estimated_cost_inr: z.string().nullable(),
-  cost_is_estimate: z.boolean()
+  cost_is_estimate: z.boolean(),
+  pricing_coverage: PricingCoverageSchema,
+  priced_reported_count: z.number().int().nonnegative(),
+  unpriced_reported_count: z.number().int().nonnegative()
 });
 export type ObservabilityProviderMetric = z.infer<
   typeof ObservabilityProviderMetricSchema
@@ -189,8 +198,11 @@ export const ObservabilityBudgetStatusSchema = z.object({
   spend_inr_estimated_from_reported: z.string().nullable(),
   spend_inr_reservation_estimate: z.string(),
   spend_inr_reserved: z.string(),
-  spend_utilization_pct: z.number().finite().min(0),
+  spend_utilization_pct: z.number().finite().min(0).nullable(),
   pricing_available: z.boolean(),
+  pricing_coverage: PricingCoverageSchema,
+  priced_reported_count: z.number().int().nonnegative(),
+  unpriced_reported_count: z.number().int().nonnegative(),
   cost_is_estimate: z.literal(true),
   by_provider: z.array(
     z.object({
@@ -199,6 +211,8 @@ export const ObservabilityBudgetStatusSchema = z.object({
       provider_reported_tokens: z.number().int().nonnegative(),
       estimated_tokens: z.number().int().nonnegative(),
       estimated_cost_inr: z.string().nullable(),
+      pricing_coverage: PricingCoverageSchema,
+      unpriced_reported_count: z.number().int().nonnegative(),
       reservation_estimate_inr: z.string()
     })
   ),
@@ -210,6 +224,8 @@ export const ObservabilityBudgetStatusSchema = z.object({
       provider_reported_tokens: z.number().int().nonnegative(),
       estimated_tokens: z.number().int().nonnegative(),
       estimated_cost_inr: z.string().nullable(),
+      pricing_coverage: PricingCoverageSchema,
+      unpriced_reported_count: z.number().int().nonnegative(),
       reservation_estimate_inr: z.string()
     })
   ),
@@ -219,6 +235,8 @@ export const ObservabilityBudgetStatusSchema = z.object({
       provider_reported_tokens: z.number().int().nonnegative(),
       estimated_tokens: z.number().int().nonnegative(),
       estimated_cost_inr: z.string().nullable(),
+      pricing_coverage: PricingCoverageSchema,
+      unpriced_reported_count: z.number().int().nonnegative(),
       reservation_estimate_inr: z.string()
     })
   )
@@ -241,7 +259,10 @@ export const AdminTeamMetricSchema = z.object({
   spend_inr_estimated_from_reported: z.string().nullable(),
   spend_inr_reservation_estimate: z.string(),
   spend_inr_reserved: z.string(),
-  budget_utilization_pct: z.number().finite().min(0),
+  pricing_coverage: PricingCoverageSchema,
+  priced_reported_count: z.number().int().nonnegative(),
+  unpriced_reported_count: z.number().int().nonnegative(),
+  budget_utilization_pct: z.number().finite().min(0).nullable(),
   p50_latency_ms: z.number().finite().nonnegative().nullable(),
   p95_latency_ms: z.number().finite().nonnegative().nullable()
 });

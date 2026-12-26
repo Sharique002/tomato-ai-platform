@@ -15,8 +15,8 @@
 | Command | Purpose | Where Run |
 |---|---|---|
 | `npm ci` | Clean install from lockfile | Local / CI |
-| `npm run db:migrate` | Run idempotent migrations (`0001`–`0006`) via `MIGRATION_DATABASE_URL` | Local |
-| `npm run db:provision-app-role` | Provision/update `tomato_app` role and minimal table/function grants | Local |
+| `npm run db:migrate` | Run idempotent migrations (`0001`–`0007`) via `MIGRATION_DATABASE_URL` | Local |
+| `npm run db:provision-app-role` | Provision/update `tomato_app`, revoke `PUBLIC` on admin functions, and apply minimal grants | Local |
 | `npm run db:prune-traces` | Explicit trace retention pruning (`--days 30`, `--dry-run`, `--team-id`; never touches `usage_ledger`) | Local / Scheduled |
 | `npm run typecheck` | Typecheck all 4 workspaces | Local / CI |
 | `npm run test` | Unit & contract tests (mocked `fetch`; zero quota spent) | Local / CI |
@@ -44,6 +44,9 @@
 - `GET /api/admin/observability/providers`
 - `GET /api/admin/observability/models`
 - `GET /api/admin/traces?team_id=<UUID>&limit=25&cursor=`
+
+### Pricing Coverage Semantics (M7.1)
+All observability spend endpoints return `pricing_coverage` (`"complete"` | `"partial"` | `"unavailable"`), `priced_reported_count`, and `unpriced_reported_count` scoped precisely to that endpoint/group (team, provider, model, day, window, or monthly period). Totals and spend utilization percentages return `null` whenever coverage is `"partial"` or unpriced provider-reported rows exist, preventing partial sums from appearing complete. Reservation estimates (`completed_usage_unavailable`) and outstanding reservations remain separate fields.
 
 ### Browser Dashboard (`GET /dashboard`)
 1. Open `http://127.0.0.1:8787/dashboard` in a browser while running the gateway locally.
