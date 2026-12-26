@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import {
   ChatCompletionRequestSchema,
+  ChatPromptReferenceSchema,
   EmbeddingRequestSchema,
   EvalProvidersResponseSchema,
   EvalTeamRequestSchema,
@@ -15,11 +16,15 @@ import {
   type TenantContext
 } from "@tomato-ai/contracts";
 import {
+  createPostgresEvalRepository,
+  createPostgresPromptRepository,
   createPostgresSemanticCacheRepository,
   createPostgresTeamRepository,
   extractBearerToken,
   hashApiKey,
   isValidApiKeyFormat,
+  type EvalRepository,
+  type PromptRepository,
   type SemanticCacheRepository,
   type TeamRepository,
   type UsageSettlementInput
@@ -77,6 +82,9 @@ import {
   type CompiledResponseJsonSchema
 } from "./guardrails/json-schema";
 import { redactRequestPii, UnsafeGuardrailPayloadError } from "./guardrails/pii";
+import type { EvalMockRunner } from "./evals/mock-runner";
+import { registerM6Routes } from "./m6-routes";
+import { PromptRenderError, renderPromptMessages } from "./prompts/renderer";
 import { buildCandidatePlan } from "./routing";
 
 export const DEFAULT_SERVICE_VERSION = "0.1.0";
@@ -104,11 +112,11 @@ export const IMPLEMENTED_CAPABILITIES = [
   "team-token-budget-reservations",
   "inr-budget-accounting",
   "semantic-cache-pgvector",
-  "pii-redaction-and-guardrails"
+  "pii-redaction-and-guardrails",
+  "prompt-registry-and-evaluations"
 ] as const;
 
 export const NOT_IMPLEMENTED_CAPABILITIES = [
-  "prompt-registry-and-evaluations",
   "tracing-dashboard-and-spend",
   "refund-resolution-agent",
   "embeddings-endpoint",
@@ -120,6 +128,9 @@ export interface CreateAppOptions {
   fetchImpl?: typeof fetch;
   teamRepository?: TeamRepository;
   semanticCacheRepository?: SemanticCacheRepository;
+  promptRepository?: PromptRepository;
+  evalRepository?: EvalRepository;
+  evalMockRunner?: EvalMockRunner;
   circuitBreaker?: ProviderCircuitBreaker;
   latencyTracker?: ProviderLatencyTracker;
   routingConfig?: RoutingEngineConfig;
@@ -240,6 +251,28 @@ export function createApp(options: CreateAppOptions = {}) {
     return createPostgresSemanticCacheRepository(connectionString);
   };
 
+  const getPromptRepository = (env: GatewayBindings): PromptRepository | null => {
+    if (options.promptRepository) {
+      return options.promptRepository;
+    }
+    const connectionString = resolveDatabaseConnectionString(env);
+    if (!connectionString) {
+      return null;
+    }
+    return createPostgresPromptRepository(connectionString);
+  };
+
+  const getEvalRepository = (env: GatewayBindings): EvalRepository | null => {
+    if (options.evalRepository) {
+      return options.evalRepository;
+    }
+    const connectionString = resolveDatabaseConnectionString(env);
+    if (!connectionString) {
+      return null;
+    }
+    return createPostgresEvalRepository(connectionString);
+  };
+
   type AuthenticatedResult = Exclude<
     Awaited<ReturnType<TeamRepository["authenticateApiKeyHash"]>>,
     { status: "invalid" } | { status: "revoked" }
@@ -352,7 +385,7 @@ export function createApp(options: CreateAppOptions = {}) {
     return c.json({
       service: "tomato-ai-gateway",
       version,
-      status: "phase_06_guardrails",
+      status: "phase_07_prompt_registry_and_evals",
       databaseConfigured: Boolean(
         options.teamRepository || resolveDatabaseConnectionString(env)
       ),
@@ -372,6 +405,8 @@ export function createApp(options: CreateAppOptions = {}) {
         chatCompletions:
           "POST /v1/chat/completions (auth, M5 guardrails, M2 routing/resilience, M3 RPM/token/INR enforcement, M4 semantic cache)",
         cacheStats: "GET /api/cache/stats (auth, team-scoped)",
+        prompts: "POST/GET /api/prompts, /:name, /:name/versions, /:name/active, /:name/promote (auth)",
+        evals: "POST/GET /api/eval/datasets, /:id/cases, /api/eval/runs, /:id (auth; mock default)",
         models: "GET /v1/models (501 not implemented)",
         embeddings: "POST /v1/embeddings (501 not implemented)",
         evalProviders: "GET /api/eval/providers (requires ENABLE_EVAL_ENDPOINTS=true)",
@@ -533,6 +568,120 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
+  registerM6Routes({
+    app,
+    authenticateRequest: async (authHeader, env) => {
+      const outcome = await authenticateRequest(authHeader, env);
+      if (!outcome.ok) return outcome;
+      return { ok: true, auth: outcome.auth };
+    },
+    getPromptRepository,
+    getEvalRepository,
+    evalMockRunner: options.evalMockRunner,
+    executeLiveEval: async ({ env, authHeader, requestId, body }) => {
+      const started = performance.now();
+      const res = await app.request(
+        "/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(authHeader ? { authorization: authHeader } : {}),
+            [REQUEST_ID_HEADER]: requestId
+          },
+          body: JSON.stringify(body)
+        },
+        env
+      );
+      const latencyMs = Math.max(0, Math.round((performance.now() - started) * 1000) / 1000);
+      const providerHeader = res.headers.get("x-tomato-provider");
+      const provider =
+        providerHeader === "groq" || providerHeader === "cloudflare-workers-ai"
+          ? providerHeader
+          : null;
+
+      let json: Record<string, unknown> = {};
+      try {
+        json = (await res.json()) as Record<string, unknown>;
+      } catch {
+        // leave empty
+      }
+
+      if (!res.ok) {
+        const errObj = (json.error ?? {}) as { code?: unknown; message?: unknown };
+        return {
+          ok: false,
+          status: res.status,
+          outputText: null,
+          provider,
+          latencyMs,
+          inputTokens: null,
+          outputTokens: null,
+          totalTokens: null,
+          usageAvailable: false,
+          estimatedCostInr: null,
+          costSource: "unavailable",
+          errorCode: typeof errObj.code === "string" ? errObj.code : `http_${res.status}`,
+          errorMessage: typeof errObj.message === "string" ? errObj.message : "Live evaluation request failed."
+        };
+      }
+
+      const choices = Array.isArray(json.choices) ? (json.choices as Array<{ message?: { content?: unknown } }>) : [];
+      const content = choices[0]?.message?.content;
+      const usage =
+        typeof json.usage === "object" && json.usage !== null
+          ? (json.usage as { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown })
+          : null;
+      const hasUsage =
+        usage !== null &&
+        typeof usage.prompt_tokens === "number" &&
+        typeof usage.completion_tokens === "number" &&
+        typeof usage.total_tokens === "number";
+
+      let estimatedCostInr: string | null = null;
+      let costSource: "estimated" | "unavailable" = "unavailable";
+      if (hasUsage && provider) {
+        const actualModel = typeof json.model === "string" ? json.model : body.model;
+        let profiles: readonly ProviderCostProfile[] = options.routingConfig?.costProfiles ?? [];
+        if (options.routingConfig?.costProfiles === undefined) {
+          const parsedProfiles = parseCostProfilesJson(env.PROVIDER_COST_PROFILES_JSON);
+          if (!("error" in parsedProfiles)) profiles = parsedProfiles.profiles;
+        }
+        let fxRate = options.usdToInrRate;
+        if (fxRate === undefined) {
+          const parsedRate = parseUsdToInrRate(env.USD_TO_INR_RATE);
+          if (!("error" in parsedRate)) fxRate = parsedRate.rate;
+        }
+        const profile = findCostProfile(profiles, provider, actualModel);
+        if (profile && fxRate !== undefined) {
+          estimatedCostInr = calculateEstimatedCostInr({
+            inputTokens: usage.prompt_tokens as number,
+            outputTokens: usage.completion_tokens as number,
+            profile,
+            usdToInrRate: fxRate
+          }).costInr;
+          costSource = "estimated";
+        }
+      }
+
+      return {
+        ok: true,
+        status: res.status,
+        outputText: typeof content === "string" ? content : "",
+        provider,
+        latencyMs,
+        inputTokens: hasUsage ? (usage.prompt_tokens as number) : null,
+        outputTokens: hasUsage ? (usage.completion_tokens as number) : null,
+        totalTokens: hasUsage ? (usage.total_tokens as number) : null,
+        usageAvailable: hasUsage,
+        estimatedCostInr,
+        costSource,
+        errorCode: null,
+        errorMessage: null
+      };
+    }
+  });
+
   app.get("/v1/models", (c) => {
     return c.json(
       createOpenAiError(
@@ -589,7 +738,113 @@ export function createApp(options: CreateAppOptions = {}) {
       );
     }
 
-    const parsed = ChatCompletionRequestSchema.safeParse(body);
+    let requestCandidate: unknown = body;
+    let resolvedPromptMeta: { name: string; version: number } | null = null;
+    if (typeof body === "object" && body !== null && !Array.isArray(body)) {
+      const obj = body as Record<string, unknown>;
+      const hasPrompt = Object.prototype.hasOwnProperty.call(obj, "prompt") && obj.prompt !== undefined;
+      const hasMessages = Object.prototype.hasOwnProperty.call(obj, "messages") && obj.messages !== undefined;
+      if (hasPrompt && hasMessages) {
+        return c.json(
+          createOpenAiError(
+            "Provide either messages or prompt, not both.",
+            "invalid_request_error",
+            "ambiguous_prompt_input"
+          ),
+          400
+        );
+      }
+      if (hasPrompt) {
+        const promptRefParsed = ChatPromptReferenceSchema.safeParse(obj.prompt);
+        if (!promptRefParsed.success) {
+          return c.json(
+            createOpenAiError(
+              promptRefParsed.error.issues[0]?.message ?? "Invalid prompt reference.",
+              "invalid_request_error",
+              "schema_validation_failed",
+              "prompt"
+            ),
+            400
+          );
+        }
+        const promptRepo = getPromptRepository(env);
+        if (!promptRepo) {
+          return c.json(
+            createOpenAiError(
+              "Database is not configured for prompt resolution.",
+              "api_error",
+              "database_not_configured"
+            ),
+            503
+          );
+        }
+        let resolvedPrompt;
+        try {
+          resolvedPrompt =
+            promptRefParsed.data.version !== undefined
+              ? await promptRepo.getPromptVersion(
+                  authResult.teamId,
+                  promptRefParsed.data.name,
+                  promptRefParsed.data.version
+                )
+              : await promptRepo.getActivePromptVersion(
+                  authResult.teamId,
+                  promptRefParsed.data.name
+                );
+        } catch {
+          return c.json(
+            createOpenAiError(
+              "Prompt registry backend error.",
+              "api_error",
+              "prompt_registry_backend_error"
+            ),
+            500
+          );
+        }
+        if (!resolvedPrompt) {
+          return c.json(
+            createOpenAiError(
+              "Requested prompt or version was not found.",
+              "not_found_error",
+              promptRefParsed.data.version !== undefined
+                ? "prompt_version_not_found"
+                : "prompt_not_found"
+            ),
+            404
+          );
+        }
+        let rendered;
+        try {
+          rendered = renderPromptMessages({
+            systemTemplate: resolvedPrompt.version.system_template,
+            userTemplate: resolvedPrompt.version.user_template,
+            variableSchema: resolvedPrompt.version.variable_schema,
+            variables: promptRefParsed.data.variables
+          });
+        } catch (err) {
+          if (err instanceof PromptRenderError) {
+            return c.json(
+              createOpenAiError(err.message, "invalid_request_error", err.code, "prompt.variables"),
+              400
+            );
+          }
+          throw err;
+        }
+        const { prompt: _omitted, ...rest } = obj;
+        requestCandidate = { ...rest, messages: rendered.messages };
+        resolvedPromptMeta = {
+          name: resolvedPrompt.prompt.name,
+          version: resolvedPrompt.version.version
+        };
+      }
+    }
+
+    if (resolvedPromptMeta) {
+      c.header("x-tomato-prompt-name", resolvedPromptMeta.name);
+      c.header("x-tomato-prompt-version", String(resolvedPromptMeta.version));
+    }
+
+    const parsed = ChatCompletionRequestSchema.safeParse(requestCandidate);
     if (!parsed.success) {
       const firstIssue = parsed.error.issues[0];
       const param =
@@ -1132,6 +1387,7 @@ export function createApp(options: CreateAppOptions = {}) {
           [REQUEST_ID_HEADER]: requestId,
           ...rateLimitHeaders,
           "x-tomato-cache": cacheStatus,
+          ...(resolvedPromptMeta ? { "x-tomato-prompt-name": resolvedPromptMeta.name, "x-tomato-prompt-version": String(resolvedPromptMeta.version) } : {}),
           "x-tomato-provider": diagnostics.provider,
           "x-tomato-model": diagnostics.model,
           "x-tomato-routing-mode": plan.mode,

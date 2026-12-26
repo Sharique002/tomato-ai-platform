@@ -20,6 +20,8 @@ ENFORCE_INR_BUDGET = "false"
 SEMANTIC_CACHE_ENABLED = "true"
 SEMANTIC_CACHE_SIMILARITY_THRESHOLD = "0.92"
 SEMANTIC_CACHE_TTL_SECONDS = "300"
+# Keep "false" unless an operator explicitly enables live quota-consuming eval runs.
+ENABLE_LIVE_EVAL_RUNS = "false"
 
 # Production Neon PostgreSQL via Cloudflare Hyperdrive (use Neon's UNPOOLED connection string):
 # [[hyperdrive]]

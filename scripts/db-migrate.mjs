@@ -9,7 +9,8 @@ const migrationFiles = [
   "0001_teams_and_api_keys.sql",
   "0002_budgets_usage_and_rate_limits.sql",
   "0003_estimated_usage_accounting.sql",
-  "0004_semantic_cache.sql"
+  "0004_semantic_cache.sql",
+  "0005_prompt_registry_evaluations.sql"
 ];
 
 const connectionString =

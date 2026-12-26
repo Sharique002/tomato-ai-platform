@@ -15,51 +15,34 @@
 | **M2** | Routing, fallback, retries, circuit breakers and chaos | Implemented, mock-tested & CI green |
 | **M3** | Team budgets, token limits and RPM limits | Locally verified & CI green |
 | **M4** | Tenant-isolated semantic cache | Complete locally & CI green (`38d0a58`, run `51957353698`) |
-| **M5** | PII redaction, blocked topics and JSON Schema guardrails | Implemented & locally verified (unit + PG16) |
-| **M6** | Prompt registry, datasets, evaluations and promotion | Not started |
+| **M5/M5.1** | PII redaction, blocked topics, nested-field hardening & JSON Schema guardrails | Complete & CI green (`1185cee`, `d5060c2`) |
+| **M6** | Prompt registry, datasets, evaluations and promotion | Implemented & locally verified (unit + PG16 `tomato_app` RLS) |
 | **M7** | Tracing, metrics, dashboard and spend visibility | Not started |
 | **M8** | Refund-resolution reference agent | Not started |
 
-## M5 Guardrails: PII Redaction, Blocked Topics & JSON Schema Validation
+## M6 Prompt Registry & Evaluation Engine (`0005_prompt_registry_evaluations.sql`)
 
-### Request Execution Order (`POST /v1/chat/completions`)
-1. Authenticate Bearer `tmt_` API key and resolve trusted `TeamPolicy` (including `blockedTopics`).
-2. Parse `X-Tomato-Chaos`, JSON body, and `ChatCompletionRequestSchema` (now supporting `response_format`).
-3. Reject `stream: true` + `response_format.type = "json_schema"` (`400 unsupported_streaming_response_format`).
-4. If `response_format.type = "json_schema"`, validate & compile locally (`400 invalid_json_schema` before any embedding, RPM, M3, or provider call).
-5. **PII Redaction (`apps/gateway/src/guardrails/pii.ts`)**: non-mutating, deterministic local replacement across all forwarded text-bearing fields — `messages[].content`, `messages[].name`, `assistant.refusal`, JSON-aware `assistant.tool_calls[].function.arguments` (values only; raw fallback on malformed JSON; depth capped at `32`), `tools[].function.description`, schema descriptive keywords (`description`, `title`, `$comment`) inside `tools[].function.parameters` and `response_format.json_schema.schema`, `response_format.json_schema.description`, and `user` — in strict order: **emails** (`[REDACTED_EMAIL]`) → **Aadhaar** (`[REDACTED_AADHAAR]`, before phones to avoid overlap; preserves 12-digit `91[6-9]...` Indian phones) → **PAN** (`[REDACTED_PAN]`) → **Indian & international phones** (`[REDACTED_PHONE]`). Runs **before** schema compilation so repair prompts never carry unredacted descriptions. Excessively nested payloads fail closed with HTTP `400 invalid_guardrail_payload`.
-6. **Blocked-Topic Enforcement (`apps/gateway/src/guardrails/blocked-topics.ts`)**: normalizes all forwarded text fields (including nested tool-call argument values/keys, refusal text, tool/parameter/schema descriptions, `name`, and `user`) and team `blockedTopics` (Unicode letters/digits, lowercase, padded spaces — zero dynamic `RegExp`), matching whole words and multiword phrases. Returns generic HTTP `403 permission_error / blocked_topic` before schema compilation, RPM, embeddings, M3 budget reservation, or inference.
-7. Validate pricing/cache config, build M2 candidate plan from `sanitizedRequest`, consume per-key RPM.
-8. **Cache Eligibility & Bypass (`apps/gateway/src/cache.ts`)**: bypasses semantic cache (and skips embedding calls!) whenever `piiResult.piiDetected`, `response_format !== undefined` (prevents returning unvalidated responses across schemas), `chaosDirective.active`, streaming, tool calls, multi-turn, `user`, or oversized prompts.
-9. **M3 Budget Reservation (including repair capacity)**: for `json_schema` requests, reserves `gen1 + repair` tokens and worst-case INR upfront inside one atomic transaction.
-10. Execute generation 1 via M2 resilience with `sanitizedRequest` (both Groq and Cloudflare adapters forward `response_format`).
-11. If `json_schema` requested: parse strictly via `JSON.parse` and validate locally via `@cfworker/json-schema` (`Validator`, zero `eval`/`new Function`, zero remote fetch):
-    - **Valid first attempt:** settle `ledgerId1` with gen 1 actuals (or gen-1-only estimate if usage unavailable), releasing the entire unused repair reservation (`x-tomato-repair-attempts: 0`, `x-tomato-schema-validated: true`).
-    - **Invalid first attempt:** invoke atomic `settleAndReserveRepair()` (locks `teams`, settles gen 1 preserving its provider/model/metering, verifies remaining budget for repair, inserts `:repair` `usage_ledger` row — zero race window, zero DB migration). If budget is exhausted after gen 1, returns `429` without calling repair. Otherwise builds **exactly one** repair request from `sanitizedRequest` (with schema, sanitized truncated validation errors, and optional bounded PII-redacted snippet of failed output), runs it through M2 resilience, settles row 2, and re-validates. Still invalid → HTTP `502 response_schema_validation_failed` (never returns invalid output as success).
-    - Response `usage` sums both generations only when both reported actual counts; otherwise omitted so partial counts are never misrepresented as totals (per-generation rows always live in `usage_ledger`).
+### Database Schema & Tenant Isolation (14 RLS-forced tenant tables total)
+- **M6 tables (all `ENABLE` + `FORCE ROW LEVEL SECURITY` via `app.current_team_id`):** `prompt_templates`, `prompt_versions`, `prompt_deployments`, `eval_datasets`, `eval_dataset_cases`, `eval_runs`, `eval_results`.
+- Composite foreign keys include `team_id` (and `prompt_id` / `dataset_id`) so cross-team references are impossible at the schema level.
+- **Immutability:** `prompt_versions` grants `SELECT, INSERT` only to `tomato_app` (no `UPDATE`/`DELETE`) **plus** trigger `trg_prompt_versions_immutable` raising `55000` on any `UPDATE`.
+- **Transactional Promotion:** `promotePromptVersion()` locks `prompt_templates FOR UPDATE`, flips `is_active = FALSE` on the prior active row in `prompt_deployments`, and inserts a new active row (partial unique index `idx_prompt_deployments_one_active` enforces at most one active version while keeping full promotion history).
 
-### JSON Schema Limits & Unsupported Features
-- Supported dialects: Draft `04`, `07`, `2019-09`, `2020-12` (via `@cfworker/json-schema`, no `eval` or remote fetch).
-- Limits: max `32,768` UTF-8 bytes, depth `<= 16`, node count `<= 500`, regex `pattern` and `patternProperties` key length `<= 256`, quantifier bounds `<= 64`.
-- **Static Regex Safety Policy (M5.1):** applied to both `pattern` and every key in `patternProperties` without executing untrusted patterns — rejects backreferences, lookarounds, large quantifier bounds (`> 64`), invalid syntax, nested quantifiers (`safe-regex2`), and ambiguous repeated alternations / high backtracking scores (`redos-detector`, `maxScore: 50`, `maxSteps: 2500`, `timeout: 200ms`, probing both direct and anchored forms; fails closed on analyzer error or timeout). Note: static analysis reduces ReDoS exposure sharply but is not a formal linear-time guarantee for arbitrary ECMAScript regexes.
-- Rejected before provider calls: remote/non-local `$ref` (only local `#/...` pointers resolved inside the root schema are permitted), `$dynamicRef`, `$recursiveRef`, `$dynamicAnchor`, `$recursiveAnchor`, `$vocabulary`, remote `$id`/`id`, unsupported `$schema`, malformed core keywords, unsafe regexes, and `stream: true` with `json_schema`.
+### Safe Prompt Rendering & Chat Completions Integration
+- `apps/gateway/src/prompts/renderer.ts` performs **single-pass** deterministic `{{var}}` substitution (no `eval`, no `new Function`, no recursive re-interpolation).
+- Rejects unclosed `{{`, stray `}}`, nested braces, invalid identifiers, undeclared placeholders, missing required variables, unknown variables, wrong primitive types (`string`/`number`/`boolean` only), templates `> 32 KB`, variable values `> 8 KB`, and rendered output `> 64 KB`.
+- `POST /v1/chat/completions` accepts optional `prompt: { name, version?, variables }` (mutually exclusive with `messages` — supplying both returns `400 ambiguous_prompt_input`). When `version` is omitted, the active version is resolved dynamically from PostgreSQL (no redeploy needed). Diagnostic headers `x-tomato-prompt-name` and `x-tomato-prompt-version` are attached on both JSON and SSE responses. Rendered messages flow straight through M5.1 → M5 → M4 → M3 → M2.
 
-### Known M5 Limitations
-- Deterministic regex PII redaction does not catch arbitrary free-text names/addresses (no ML/LLM NER is used at ₹0 cost).
-- Because callers supply `system` messages over the API, all client-supplied message roles (`system`, `user`, `assistant`, `tool`) are scanned for `blocked_topics`; avoid echoing blocked keywords verbatim in client system prompts.
-- Structured-output responses (`response_format`) bypass semantic caching conservatively until schema-aware caching is introduced.
-- Streaming `response_format.type = "json_schema"` is rejected (`400`) rather than returned unvalidated.
+### Evaluation Datasets, 4-Way A/B Matrix & Metrics
+- Deterministic rules (no LLM-as-judge): `exact_normalized`, `contains`, `json_schema` (validated at case-creation time via M5.1 `compileResponseJsonSchema`, including regex safety).
+- Bounded sequential matrix (`<= 5` cases/run, max `20` generations): **A** (`version_a` × `model_a`), **B** (`version_a` × `model_b`), **C** (`version_b` × `model_a`), **D** (`version_b` × `model_b`). One failing case records `status = "error"` without aborting unrelated combinations.
+- Metrics (`apps/gateway/src/evals/metrics.ts`): `accuracy_pct = passed_cases / total_cases * 100`, `avg_latency_ms`, nearest-rank `p50_latency_ms` / `p95_latency_ms`, token totals (`null` if any case lacked usage), and `estimated_cost_inr` (`null` when mock or when usage/pricing is unavailable). `latency_source` (`simulated` | `measured`) and `cost_source` (`mock` | `estimated` | `unavailable`) keep mock and live data strictly separated.
 
-## M4 Tenant-Isolated Semantic Cache (`0004_semantic_cache.sql`)
-- Real Cloudflare Workers AI `@cf/baai/bge-small-en-v1.5` (384-d) embeddings via `/ai/v1/embeddings`; exact tenant-filtered cosine similarity search (`1 - (embedding <=> $3::vector)`), threshold `0.92`, TTL `300s`, no HNSW/IVFFlat.
-- `semantic_cache_entries` and `semantic_cache_stats` enforce `ENABLE` + `FORCE ROW LEVEL SECURITY` via `tomato_app`.
-- Hits generate fresh `id`/`created`, omit `usage`, skip M3 reservation/charging, and do not update M2 breaker/EWMA latency.
+### Accounting & Security Modes
+- **Mock mode (default, `mode: "mock"`):** runs safe rendering, M5/M5.1 PII redaction, and blocked-topic enforcement locally with a deterministic mock runner (zero network calls, zero quota spent, **zero writes** to authoritative `usage_ledger`, `cost_source = "mock"`, `estimated_cost_inr = null`).
+- **Live mode (`mode: "live"`):** blocked (`403 live_eval_disabled`) unless operator explicitly sets `ENABLE_LIVE_EVAL_RUNS="true"`. Invokes `app.request("/v1/chat/completions", ...)` directly so every generation passes through M2 routing, M3 RPM/budget reservation & settlement (exactly once per call), M4 cache eligibility, and M5/M5.1 guardrails + repair accounting.
 
-## M3 Budgets, Token Accounting & Rate Limits (`0002` + `0003`)
-- All 7 tenant tables enforce `ENABLE` + `FORCE ROW LEVEL SECURITY`.
-- Zero vendor prices or FX rates are hardcoded; `ENFORCE_INR_BUDGET` is strict.
-- Pre-request token estimation is conservative (`estimateRequestTokens`: UTF-8 bytes + framing overhead, omitted output limit defaults to `1024`, clamped to `128,000` input / `32,768` output).
-
-## Preserved M2 Notes
-- Circuit breaker and EWMA latency tracker remain isolate-local in memory inside Cloudflare Workers.
-- Quality rankings remain provisional configured rankings until M6 evaluation data exists.
+## Preserved M1–M5.1 Notes
+- M5.1 nested-field PII redaction, blocked-topic scanning, and static regex safety (`safe-regex2` + `redos-detector`, `maxSteps: 2500`, `timeout: 200ms`) remain unchanged and protect rendered prompt messages as well.
+- M4 semantic cache continues bypassing PII-bearing and `response_format` requests.
+- Circuit breaker and EWMA latency tracker remain isolate-local; Neon Free + Hyperdrive deployment and live Cloudflare embedding verification remain pending.

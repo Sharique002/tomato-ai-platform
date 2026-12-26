@@ -62,7 +62,28 @@ try {
     }
   }
 
-  const cacheEntriesReg = await client.query("SELECT to_regclass('public.semantic_cache_entries') AS r");
+  // M6 tenant-owned prompt registry & evaluation tables (RLS-forced; prompt_versions immutable)
+  const pvReg = await client.query("SELECT to_regclass('public.prompt_versions') AS r");
+  if (pvReg.rows[0]?.r) {
+    await client.query(`REVOKE ALL ON TABLE prompt_versions FROM ${ident}`);
+    await client.query(`GRANT SELECT, INSERT ON TABLE prompt_versions TO ${ident}`);
+  }
+  for (const tbl of [
+    "prompt_templates",
+    "prompt_deployments",
+    "eval_datasets",
+    "eval_dataset_cases",
+    "eval_runs",
+    "eval_results"
+  ]) {
+    const reg = await client.query("SELECT to_regclass($1) AS r", [`public.${tbl}`]);
+    if (reg.rows[0]?.r) {
+      await client.query(`REVOKE ALL ON TABLE ${tbl} FROM ${ident}`);
+      await client.query(`GRANT SELECT, INSERT, UPDATE ON TABLE ${tbl} TO ${ident}`);
+    }
+  }
+
+    const cacheEntriesReg = await client.query("SELECT to_regclass('public.semantic_cache_entries') AS r");
   if (cacheEntriesReg.rows[0]?.r) {
     await client.query(`REVOKE ALL ON TABLE semantic_cache_entries FROM ${ident}`);
     await client.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE semantic_cache_entries TO ${ident}`);

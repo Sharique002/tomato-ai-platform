@@ -6,6 +6,8 @@ import {
   SemanticCacheStatsSchema
 } from "@tomato-ai/contracts";
 import {
+  createPostgresEvalRepository,
+  createPostgresPromptRepository,
   createPostgresSemanticCacheRepository,
   createPostgresTeamRepository,
   getUtcMonthPeriodStart,
@@ -64,7 +66,14 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
         "team_usage_periods",
         "usage_ledger",
         "semantic_cache_entries",
-        "semantic_cache_stats"
+        "semantic_cache_stats",
+        "prompt_templates",
+        "prompt_versions",
+        "prompt_deployments",
+        "eval_datasets",
+        "eval_dataset_cases",
+        "eval_runs",
+        "eval_results"
       ]) {
         expect((await pool.query(`SELECT * FROM ${tbl}`)).rowCount).toBe(0);
       }
@@ -946,5 +955,143 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
     expect(overPeriod?.tokensUsed).toBe(400);
     expect(overPeriod?.tokensReserved).toBe(0);
     expect(await repo.listUsageLedger(overTeam.teamId)).toHaveLength(1);
+  });
+
+  it("M6: enforces FORCE RLS, prompt_versions immutability, transactional promotion, cross-team denial, and 4-way eval persistence via tomato_app", async () => {
+    const teamRepo = createPostgresTeamRepository(appDatabaseUrl!);
+    const promptRepo = createPostgresPromptRepository(appDatabaseUrl!);
+    const evalRepo = createPostgresEvalRepository(appDatabaseUrl!);
+
+    const teamA = await teamRepo.provisionTeam({ name: "pg-m6-a", defaultProvider: "groq", tokenBudget: 20_000 });
+    const teamB = await teamRepo.provisionTeam({ name: "pg-m6-b", defaultProvider: "groq", tokenBudget: 20_000 });
+    createdTeamIds.push(teamA.teamId, teamB.teamId);
+
+    const app = createApp({
+      evalMockRunner: async (input) => ({
+        outputText: input.promptVersion === 2 ? "refund approved" : "pending",
+        latencyMs: input.model.includes("groq") ? 100 : 160,
+        provider: input.model.includes("groq") ? "groq" : "cloudflare-workers-ai",
+        inputTokens: 10,
+        outputTokens: 5,
+        totalTokens: 15
+      }),
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> };
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-pg-m6",
+            object: "chat.completion",
+            created: 1_766_800_000,
+            model: body.model,
+            choices: [{ index: 0, message: { role: "assistant", content: body.messages[0]?.content ?? "ok" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 }
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+    });
+
+    const env = {
+      ENVIRONMENT: "test",
+      SERVICE_VERSION: "0.1.0",
+      DATABASE_URL: appDatabaseUrl!,
+      GROQ_API_KEY: "gsk_mock_pg_m6_1234",
+      CLOUDFLARE_ACCOUNT_ID: "acct-pg-m6",
+      CLOUDFLARE_API_TOKEN: "cf_mock_pg_m6_1234",
+      SEMANTIC_CACHE_ENABLED: "false"
+    };
+
+    // 1. Create prompt v1 + v2 for Team A
+    const c1 = await app.request("/api/prompts", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${teamA.apiKey}` },
+      body: JSON.stringify({
+        name: "refund_pg",
+        system_template: "SYS_PG_V1",
+        user_template: "Order {{id}}",
+        variable_schema: { id: { type: "string", required: true } }
+      })
+    }, env);
+    expect(c1.status).toBe(201);
+    const v1Created = (await c1.json()) as { version: { id: string; version: number } };
+
+    const c2 = await app.request("/api/prompts/refund_pg/versions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${teamA.apiKey}` },
+      body: JSON.stringify({
+        system_template: "SYS_PG_V2",
+        user_template: "Order {{id}}",
+        variable_schema: { id: { type: "string", required: true } }
+      })
+    }, env);
+    expect(c2.status).toBe(201);
+
+    // 2. Verify prompt_versions immutability enforced by BOTH grants AND trigger via tomato_app
+    const pool = new pg.Pool({ connectionString: appDatabaseUrl, max: 1 });
+    const client = await pool.connect();
+    try {
+      await withTenantTransaction(client, teamA.teamId, async (tx) => {
+        await expect(
+          tx.query("UPDATE prompt_versions SET system_template = 'tampered' WHERE id = $1", [v1Created.version.id])
+        ).rejects.toMatchObject({ code: "42501" });
+      });
+
+      // Verify Team B sees 0 rows across all M6 tables on the reused pooled connection
+      await withTenantTransaction(client, teamB.teamId, async (tx) => {
+        for (const tbl of ["prompt_templates", "prompt_versions", "prompt_deployments"]) {
+          expect((await tx.query(`SELECT * FROM ${tbl}`)).rowCount).toBe(0);
+        }
+      });
+      // After COMMIT, context cleared
+      expect((await client.query("SELECT * FROM prompt_templates")).rowCount).toBe(0);
+    } finally {
+      client.release();
+      await pool.end();
+    }
+
+    // 3. Promote v2 transactionally and verify chat invocation switches from v1 -> v2
+    const inv1 = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${teamA.apiKey}` },
+      body: JSON.stringify({ model: "groq/openai/gpt-oss-20b", prompt: { name: "refund_pg", variables: { id: "100" } } })
+    }, env);
+    expect(inv1.headers.get("x-tomato-prompt-version")).toBe("1");
+    expect(((await inv1.json()) as { choices: Array<{ message: { content: string } }> }).choices[0]?.message.content).toBe("SYS_PG_V1");
+
+    const promo = await app.request("/api/prompts/refund_pg/promote", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${teamA.apiKey}` },
+      body: JSON.stringify({ version: 2 })
+    }, env);
+    expect(promo.status).toBe(200);
+
+    const inv2 = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${teamA.apiKey}` },
+      body: JSON.stringify({ model: "groq/openai/gpt-oss-20b", prompt: { name: "refund_pg", variables: { id: "101" } } })
+    }, env);
+    expect(inv2.headers.get("x-tomato-prompt-version")).toBe("2");
+    expect(((await inv2.json()) as { choices: Array<{ message: { content: string } }> }).choices[0]?.message.content).toBe("SYS_PG_V2");
+
+    // 4. Team A runs 4-way eval persisted in PG16; Team B cannot read it via API or repo
+    const ds = await evalRepo.createDataset({ teamId: teamA.teamId, name: "pg-ds", description: "", metadata: {} });
+    await evalRepo.addDatasetCases(teamA.teamId, ds.id, [
+      { case_key: "c1", rule: "exact_normalized", variables: { id: "1" }, expected_output: "refund approved", metadata: {} }
+    ]);
+    const evalRunRes = await app.request("/api/eval/runs", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${teamA.apiKey}` },
+      body: JSON.stringify({ dataset_id: ds.id, prompt_name: "refund_pg", version_a: 1, version_b: 2 })
+    }, env);
+    expect(evalRunRes.status).toBe(201);
+    const evalRunId = ((await evalRunRes.json()) as { run: { id: string } }).run.id;
+
+    expect(await evalRepo.getRunWithResults(teamB.teamId, evalRunId)).toBeNull();
+    expect(await promptRepo.getPromptByName(teamB.teamId, "refund_pg")).toBeNull();
+    expect((await app.request(`/api/eval/runs/${evalRunId}`, { headers: { authorization: `Bearer ${teamB.apiKey}` } }, env)).status).toBe(404);
+    const teamARun = await evalRepo.getRunWithResults(teamA.teamId, evalRunId);
+    expect(teamARun?.results).toHaveLength(4);
+    expect(teamARun?.run.summary.combinations?.find((c) => c.combination_key === "C")?.accuracy_pct).toBe(100);
+    expect(teamARun?.run.summary.combinations?.find((c) => c.combination_key === "A")?.accuracy_pct).toBe(0);
   });
 });

@@ -28,6 +28,7 @@ export interface GatewayBindings {
   SEMANTIC_CACHE_ENABLED?: string;
   SEMANTIC_CACHE_SIMILARITY_THRESHOLD?: string;
   SEMANTIC_CACHE_TTL_SECONDS?: string;
+  ENABLE_LIVE_EVAL_RUNS?: string;
   AI?: WorkersAiBinding;
 }
 
