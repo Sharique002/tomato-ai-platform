@@ -5,7 +5,10 @@
   "description": "M8 customer refund-resolution reference agent consuming the Tomato AI gateway over HTTP",
   "type": "module",
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=dist/index.mjs",
+    "dev": "npm run build && node server.mjs",
+    "start": "node server.mjs"
   },
   "dependencies": {
     "@tomato-ai/contracts": "*",

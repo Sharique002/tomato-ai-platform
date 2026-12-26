@@ -1,6 +1,6 @@
 # Tomato AI — Status & Milestone Acceptance Matrix
 
-**Last Updated:** 2026-12-27 (Phase 09.1 / M8 Refund Safety & Validation Hardening)
+**Last Updated:** 2026-12-27 (Phase 09.2 / M8 Local Runtime & Demonstration Closure)
 **Budget:** ₹0 local development only
 
 > **Verification scope note:** GitHub Actions CI (`ci.yml`) runs `npm run typecheck` and `npm run test` (unit/contract tests with mocked providers). Real PostgreSQL 16 + `pgvector` tests (`npm run test:pg`) and Wrangler dry-run checks (`npm run check:gateway-bundle`) run locally against `/home/shari/tomato-ai-lab`.
@@ -20,7 +20,18 @@
 **Status: COMPLETE & CI GREEN** *(`eef23c4` / run `52017921245`)*
 
 ## M8.1 — Refund Safety & Validation Hardening
-**Status: IMPLEMENTED & LOCALLY VERIFIED** *(15/15 unit files, 97/97 tests; 28/28 mocked/offline eval scenarios — not live model accuracy; 9/9 real PG16 `tomato_app` tests; CI verified on push)*
+**Status: COMPLETE & CI GREEN** *(`f662b1b` / run `52018921972`)*
+
+## M8.2 — Local Runtime & Demonstration Closure
+**Status: IMPLEMENTED & LOCALLY VERIFIED** *(16/16 unit/HTTP files, 100/100 tests; 9/9 real PG16 `tomato_app` tests; live HTTP smoke test on `127.0.0.1:8788` passed with graceful `SIGTERM` shutdown; Wrangler dry-run verified; CI verified on push)*
+
+| Requirement | Status | Evidence |
+|---|---|---|
+| Node.js 22 HTTP server entrypoint (`apps/refund-agent/server.mjs`) wrapping `createRefundAgentApp()` | `LIVE_VERIFIED` (local `127.0.0.1:8788`) | Bundled via `esbuild` (zero new npm deps); validates host/port/gateway URL; rejects direct Groq/Cloudflare URLs |
+| Separate `npm run dev:refund-agent` while preserving `npm run demo:refund-agent` | `LIVE_VERIFIED` | Both commands verified independently |
+| Explicit execution modes (`gateway` default vs `offline_mock` labeled `[OFFLINE MOCK — not a real LLM response]`) | `TESTED` + `LIVE_VERIFIED` | `/health` exposes `execution_mode` & `mocked_responses` |
+| Gateway connection failure fails closed (`503 gateway_unreachable`, zero draft created) | `TESTED` | `apps/refund-agent/tests/server.integration.test.ts` |
+| Cross-request state persistence, body limit (`413`), CSP headers, and graceful `SIGINT`/`SIGTERM` shutdown | `TESTED` + `LIVE_VERIFIED` | Real TCP HTTP integration test + live port `8788` smoke test (`resolve` → `approve` → `SIGTERM`) |
 
 | Requirement | Status | Evidence |
 |---|---|---|

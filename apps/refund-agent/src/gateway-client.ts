@@ -99,11 +99,34 @@ export class TomatoGatewayClient {
       ];
     }
 
-    const res = await this.fetchImpl(`${this.baseUrl}/v1/chat/completions`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(basePayload)
-    });
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(basePayload)
+      });
+    } catch {
+      return {
+        ok: false,
+        status: 503,
+        content: null,
+        errorCode: "gateway_unreachable",
+        errorMessage: "Tomato AI gateway is unreachable.",
+        headers: {
+          requestId: params.requestId ?? null,
+          provider: null,
+          model: null,
+          cacheStatus: null,
+          routingMode: null,
+          promptName: null,
+          promptVersion: null,
+          schemaValidated: null,
+          repairAttempts: null
+        },
+        latencyMs: Math.max(0, Math.round((performance.now() - start) * 1000) / 1000)
+      };
+    }
     const latencyMs = Math.max(0, Math.round((performance.now() - start) * 1000) / 1000);
     const json = (await res.json().catch(() => ({}))) as {
       choices?: Array<{ message?: { content?: unknown } }>;
@@ -150,11 +173,25 @@ export class TomatoGatewayClient {
   }
 
   async getObservabilityOverview(apiKey: string): Promise<{ status: number; body: unknown }> {
-    const res = await this.fetchImpl(`${this.baseUrl}/api/observability/overview`, {
-      method: "GET",
-      headers: { authorization: `Bearer ${apiKey}` }
-    });
-    const body = await res.json().catch(() => ({}));
-    return { status: res.status, body };
+    try {
+      const res = await this.fetchImpl(`${this.baseUrl}/api/observability/overview`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${apiKey}` }
+      });
+      const body = await res.json().catch(() => ({}));
+      return { status: res.status, body };
+    } catch {
+      return {
+        status: 503,
+        body: {
+          error: {
+            message: "Tomato AI gateway is unreachable.",
+            type: "api_error",
+            code: "gateway_unreachable",
+            param: null
+          }
+        }
+      };
+    }
   }
 }

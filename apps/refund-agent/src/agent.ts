@@ -164,8 +164,14 @@ export async function runRefundResolutionWorkflow(params: {
   });
   workflowSteps.push("gateway_completion");
 
-  // Security & policy gate failures (auth 401, blocked_topic 403, RPM/budget 429) fail closed without drafts.
-  if (!gw.ok && (gw.status === 401 || gw.status === 403 || gw.status === 429)) {
+  // Security, policy & connectivity failures fail closed without creating unverified drafts.
+  if (
+    !gw.ok &&
+    (gw.status === 401 ||
+      gw.status === 403 ||
+      gw.status === 429 ||
+      gw.errorCode === "gateway_unreachable")
+  ) {
     return {
       ok: false,
       status: gw.status,

@@ -23,11 +23,37 @@
 | `npm run test:pg` | Real PostgreSQL 16 + `pgvector` RLS, concurrency & M5–M7 tests | Local only |
 | `npm run test:live` | Opt-in live provider tests (`RUN_LIVE_PROVIDER_TESTS=true` required) | Manual only |
 | `npm run check:gateway-bundle` | `wrangler deploy --dry-run` verification | Local only |
+| `npm run dev:refund-agent` | Build & start local HTTP server (`apps/refund-agent/server.mjs`, default `http://127.0.0.1:8788`) | Local |
 | `npm run demo:refund-agent` | Run M8 offline deterministic refund-agent demo & 28-scenario mocked/offline eval | Local / CI |
 
 ## M8 Refund-Resolution Reference Agent (`apps/refund-agent`)
 
-### Offline Local Demonstration (₹0 Spend, Zero Live Calls)
+### Starting Both Servers Locally
+```bash
+# Terminal 1: Start local Tomato AI gateway (default http://127.0.0.1:8787)
+npm run dev:gateway
+
+# Terminal 2: Start Refund-Resolution Reference Agent (default http://127.0.0.1:8788)
+npm run dev:refund-agent
+```
+Open **`http://127.0.0.1:8788/`** in a browser. Enter a Tomato AI team API key (`tmt_...`, held strictly in page JS memory — never stored in `localStorage`, cookies, or URLs).
+
+### Zero-Cost Execution Modes
+- **`REFUND_AGENT_MODE=gateway` (default):** sends requests to `TOMATO_GATEWAY_URL` (`http://127.0.0.1:8787`). Optional live provider inference runs only through the local gateway when provider keys are configured in untracked `.dev.vars`.
+- **`REFUND_AGENT_MODE=offline_mock` (opt-in local UI demo):** returns explicitly labeled `[OFFLINE MOCK — not a real LLM response]` explanations and `x-tomato-provider: offline-mock` headers without calling a real LLM or requiring the gateway.
+- **`npm run demo:refund-agent`:** runs the offline automated tests and 28-scenario mocked evaluation (`100%` mocked/offline scenario pass rate — not live model accuracy).
+
+### Refund-Agent Environment Variables & Shutdown
+| Variable | Default | Purpose |
+|---|---|---|
+| `REFUND_AGENT_HOST` | `127.0.0.1` | Bind host |
+| `REFUND_AGENT_PORT` | `8788` | Bind port (`0`–`65535`) |
+| `TOMATO_GATEWAY_URL` | `http://127.0.0.1:8787` | Local Tomato AI gateway base URL (direct Groq/Cloudflare URLs rejected) |
+| `REFUND_AGENT_MODE` | `gateway` | `gateway` or `offline_mock` |
+
+Press `Ctrl+C` (`SIGINT`) or send `SIGTERM` for graceful shutdown (`server.closeIdleConnections()` + `server.close()`).
+
+### Offline Automated Demonstration (₹0 Spend, Zero Live Calls)
 ```bash
 npm run demo:refund-agent
 ```

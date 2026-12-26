@@ -18,7 +18,7 @@
 | **M5 / M5.1** | PII redaction, blocked topics, nested-field hardening & JSON Schema guardrails | Complete & CI green (`1185cee`, `d5060c2`) |
 | **M6 / M6.1** | Prompt registry, datasets, evaluations, promotion & reliability hardening | Complete & CI green (`4f1ba10` / `51990003779`, `694a2e9` / `52010679562`) |
 | **M7 / M7.1** | Tracing, metrics, dashboard, spend visibility & ACL/cost-accuracy hardening | Complete & CI green (`ffe6882`, `8a0ade2`, `e6c96b2`) |
-| **M8 / M8.1** | Refund-resolution reference agent (`apps/refund-agent`) & item-validation/clock hardening | Complete (`eef23c4`); M8.1 locally verified (28/28 mocked/offline scenarios) |
+| **M8 / M8.1 / M8.2** | Refund-resolution reference agent, item-validation/clock hardening & local Node HTTP runtime | Complete (`eef23c4`, `f662b1b`); M8.2 HTTP server (`127.0.0.1:8788`) verified |
 
 ## M7 Observability, Tracing, Metrics & Spend Visibility (`0006_observability_tracing.sql`)
 
@@ -65,6 +65,7 @@ flowchart LR
 ```
 
 ### Architectural & Security Decisions
+- **Local HTTP runtime (M8.2):** `apps/refund-agent/server.mjs` wraps `createRefundAgentApp()` using Node.js 22 `node:http` (bundled via already-installed `esbuild` to gitignored `dist/index.mjs` — zero new npm deps). Defaults to `127.0.0.1:8788` targeting `http://127.0.0.1:8787`, persists `RefundWorkflowStore` across HTTP requests, enforces a 1 MiB body limit (`413`), handles `SIGINT`/`SIGTERM` gracefully, and supports explicit `REFUND_AGENT_MODE=gateway` (default) vs `offline_mock` (explicitly labeled `[OFFLINE MOCK — not a real LLM response]`). Gateway connectivity errors fail closed with `503 gateway_unreachable` (no draft created).
 - **Zero direct provider coupling:** `apps/refund-agent` depends only on `@tomato-ai/contracts` and `hono` (zero `@tomato-ai/providers` or `@tomato-ai/db` imports). `TomatoGatewayClient` explicitly throws if configured with `api.groq.com` or `api.cloudflare.com`.
 - **Untrusted customer input:** Customer messages are delimited strictly inside JSON data — never concatenated as system instructions. Prompt-injection heuristics flag override attempts and escalate cleanly without creating a draft.
 - **Deterministic authority (no LLM override):** Exact integer-paise arithmetic, policy selection, eligibility, currency (`INR`), and `requires_human_approval` are always locked to deterministic tool outputs. Any LLM attempt to alter financial amounts, eligibility, or approval flags is blocked (`model_override_blocked = true`), and malformed JSON falls back safely to a deterministic explanation.
