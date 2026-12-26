@@ -231,6 +231,7 @@ export function registerObservabilityRoutes({
     c.header("content-security-policy", DASHBOARD_CSP);
     c.header("cache-control", "no-store");
     c.header("x-content-type-options", "nosniff");
+    c.header("x-frame-options", "DENY");
     c.header("referrer-policy", "no-referrer");
     return c.html(html, 200);
   });

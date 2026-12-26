@@ -58,6 +58,7 @@ export function createRefundAgentApp(options: RefundAgentAppOptions) {
     c.header("content-security-policy", DEMO_UI_CSP);
     c.header("cache-control", "no-store");
     c.header("x-content-type-options", "nosniff");
+    c.header("x-frame-options", "DENY");
     c.header("referrer-policy", "no-referrer");
     return c.html(demoHtml, 200);
   });

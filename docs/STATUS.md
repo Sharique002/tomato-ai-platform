@@ -1,9 +1,31 @@
 # Tomato AI — Status & Milestone Acceptance Matrix
 
-**Last Updated:** 2026-12-27 (Phase 09.2 / M8 Local Runtime & Demonstration Closure)
+**Last Updated:** 2026-12-27 (Phase 09.3 — Final Deployment Readiness & India AI Open Submission Prep)
 **Budget:** ₹0 local development only
 
-> **Verification scope note:** GitHub Actions CI (`ci.yml`) runs `npm run typecheck` and `npm run test` (unit/contract tests with mocked providers). Real PostgreSQL 16 + `pgvector` tests (`npm run test:pg`) and Wrangler dry-run checks (`npm run check:gateway-bundle`) run locally against `/home/shari/tomato-ai-lab`.
+> **Verification scope note:** GitHub Actions CI (`ci.yml`) runs `npm run typecheck` and `npm run test` (unit/contract tests with mocked providers). Real PostgreSQL 16 + `pgvector` tests (`npm run test:pg`), Wrangler dry-runs, DB ACL audits, and G2 mock-upstream load tests run locally against `/home/shari/tomato-ai-lab`.
+
+## Phase 09.3 — Final Deployment Readiness, Hardening & Submission Prep
+**Status: CODE & CONFIG RELEASE-READY; REMOTE PUBLIC DEPLOYMENT BLOCKED ON ACCOUNT AUTH & SECRETS**
+
+### Preserved Audited Fixes (from Phase 09.2 working tree)
+- `apps/refund-agent/server.mjs`: HTTP `413 payload_too_large` handling without premature socket teardown (`Content-Length` pre-check, `req.pause()`, `Connection: close`, post-`end` drain), IPv6 `formatHostForUrl()`, guarded `offline_mock` `JSON.parse`.
+- `apps/refund-agent/src/tools.ts` + `agent.ts`: `DraftIdempotencyConflictError` (`409 idempotency_key_conflict`) preventing silent reuse of an idempotency key with different order/resolution/amount/policy.
+- `apps/refund-agent/tests/server.integration.test.ts` + `refund-agent.test.ts`: strict `413` assertions (both `Content-Length` and chunked bodies), `shipping_paise` full vs partial refund test, `409` idempotency/double-decision, `404` missing draft, `400` whitespace reviewer.
+
+### New Phase 09.3 Hardening & Verification
+| Item | Status | Evidence |
+|---|---|---|
+| Gateway capability metadata & security headers (`nosniff`, `no-referrer`, `X-Frame-Options: DENY` on `/dashboard` & refund UI; no wildcard CORS) | `TESTED` | `apps/gateway/tests/competition.contracts.test.ts` |
+| Body-size caps (`16 KiB` on `/api/eval/team`, `1 MiB` on `/v1/chat/completions`) + isolate-local `EVAL_TEAM_RPM_LIMIT` (`30`/min/IP default, `429 eval_team_rate_limited`) | `TESTED` | `competition.contracts.test.ts` |
+| Gateway `[env.production]` Wrangler config (`ENABLE_EVAL_ENDPOINTS = "true"`) + clean default `--env=""` dry-run | `DRY_RUN_VERIFIED` | `1726.66 KiB / gzip: 302.52 KiB` (zero warnings) |
+| Refund-Agent Cloudflare Worker entrypoint (`apps/refund-agent/src/worker.ts` + `wrangler.toml`, fail-closed `503` without HTTPS `GATEWAY_BASE_URL`) | `TESTED` + `DRY_RUN_VERIFIED` | `908.44 KiB / gzip: 150.65 KiB` |
+| `scripts/db-provision-app-role.mjs --verify-only` (verifies `tomato_app` non-privileged, `pgvector 1.0.0`, all 7 `SECURITY DEFINER` helpers `public_exec=false`, `app_exec=true`, `owner_can_bypass_rls=true`) | `LIVE_VERIFIED` (local PG16) | All 7 functions passed (`owner_name: tomato`, `owner_can_bypass_rls: true`) |
+| Full verification suite | `PASSED` | `typecheck`: 5/5 workspaces; `test`: `17/17` files (`104/104`); `test:pg`: `9/9`; `demo:refund-agent`: `8/8` (`28/28` offline scenarios); refund build: `893.5kb` |
+| G2 50-concurrent streaming load test (`scripts/load-test-stream.mjs`, mock upstream, ₹0) | `MEASURED` | `50/50` (`0%` error); overhead p50 `24.74 ms` / p95 `30.75 ms` (cold `0ms` mock), p50 `10.73 ms` / p95 `13.39 ms` (warm `15ms` mock) |
+| Git history & working-tree secret scan | `CLEAN` | Zero real secrets found (only synthetic test strings & redaction regexes) |
+| Public HTTPS deployment (Neon Free + Hyperdrive Free + Cloudflare Workers Free) | `BLOCKED` | `wrangler` unauthenticated; `neonctl`/`gh`/cloud CLIs absent; `GROQ_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, Neon URL/Hyperdrive ID absent locally |
+| Public incognito browser checks & live 20-point public API checks | `NOT_VERIFIED` | Awaiting public deployment after user login & secret setup |
 
 ## Completed Prior Milestones (M1–M6.1)
 - **M1:** Locally verified & CI green (`7e4bb5a`, run `51949758117`; Neon Free + Hyperdrive deployment pending)

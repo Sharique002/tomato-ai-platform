@@ -9,6 +9,7 @@ export interface GatewayBindings {
   ENVIRONMENT?: string;
   SERVICE_VERSION?: string;
   ENABLE_EVAL_ENDPOINTS?: string;
+  EVAL_TEAM_RPM_LIMIT?: string;
   HYPERDRIVE?: HyperdriveLikeBinding;
   DATABASE_URL?: string;
   GROQ_API_KEY?: string;

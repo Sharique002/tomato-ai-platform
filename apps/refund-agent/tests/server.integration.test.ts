@@ -189,7 +189,7 @@ describe("M8 local HTTP server runtime", () => {
       ).json()) as { drafts: unknown[] };
       expect(draftsRes.drafts).toHaveLength(0);
 
-      // Oversized payload rejected safely with 413
+      // Oversized payload with Content-Length MUST return HTTP 413 payload_too_large (never swallowed disconnect)
       const bigRes = await fetch(`${baseUrl}/api/refunds/resolve`, {
         method: "POST",
         headers: {
@@ -197,10 +197,36 @@ describe("M8 local HTTP server runtime", () => {
           authorization: `Bearer ${apiKey}`
         },
         body: "x".repeat(1_100_000)
-      }).catch(() => null);
-      if (bigRes !== null) {
-        expect(bigRes.status).toBe(413);
-      }
+      });
+      expect(bigRes.status).toBe(413);
+      const bigBody = (await bigRes.json()) as { error: { code: string } };
+      expect(bigBody.error.code).toBe("payload_too_large");
+
+      // Chunked oversized payload (no Content-Length) MUST also return HTTP 413 payload_too_large
+      const chunkBytes = new TextEncoder().encode("y".repeat(600_000));
+      const chunkStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(chunkBytes);
+          controller.enqueue(chunkBytes);
+          controller.close();
+        }
+      });
+      const chunkedRes = await fetch(`${baseUrl}/api/refunds/resolve`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${apiKey}`
+        },
+        body: chunkStream,
+        // @ts-expect-error Node fetch supports duplex: "half" for streaming request bodies
+        duplex: "half"
+      });
+      expect(chunkedRes.status).toBe(413);
+      const chunkedBody = (await chunkedRes.json()) as { error: { code: string } };
+      expect(chunkedBody.error.code).toBe("payload_too_large");
+
+      // Server remains completely healthy after rejecting oversized payloads
+      expect((await fetch(`${baseUrl}/health`)).status).toBe(200);
     } finally {
       await started.close();
     }

@@ -424,10 +424,19 @@ export function calculate_refund_amount(params: {
   };
 }
 
+export class DraftIdempotencyConflictError extends Error {
+  readonly code = "idempotency_key_conflict" as const;
+  constructor(message: string) {
+    super(message);
+    this.name = "DraftIdempotencyConflictError";
+  }
+}
+
 /**
  * Tool 5: Idempotent simulated refund-draft creation.
  * ALWAYS creates drafts in `pending_human_approval` status — NEVER self-approves.
- * Rejects zero-value monetary refund drafts defensively.
+ * Rejects zero-value monetary refund drafts defensively and rejects reuse of an
+ * idempotency key with materially different draft parameters.
  */
 export function create_refund_draft(
   store: RefundWorkflowStore,
@@ -442,6 +451,7 @@ export function create_refund_draft(
     nowIso?: string;
   }
 ): { draft: RefundDraft; duplicate: boolean } {
+  const normalizedAmount = Number(input.refundAmount.toFixed(2));
   if (
     (input.resolution === "refund_recommended" ||
       input.resolution === "partial_refund_recommended") &&
@@ -451,6 +461,18 @@ export function create_refund_draft(
   }
   const existing = store.getDraftByIdempotencyKey(input.teamScopeKey, input.idempotencyKey);
   if (existing) {
+    const existingPaise = Math.round(existing.refund_amount * 100);
+    const incomingPaise = Math.round(normalizedAmount * 100);
+    if (
+      existing.order_id !== input.orderId ||
+      existing.resolution !== input.resolution ||
+      existingPaise !== incomingPaise ||
+      existing.policy_reference !== input.policyReference
+    ) {
+      throw new DraftIdempotencyConflictError(
+        `Idempotency key "${input.idempotencyKey}" was already used for a different refund draft request.`
+      );
+    }
     return { draft: existing, duplicate: true };
   }
   const draft: RefundDraft = {
@@ -459,7 +481,7 @@ export function create_refund_draft(
     ticket_id: input.ticketId,
     order_id: input.orderId,
     resolution: input.resolution,
-    refund_amount: Number(input.refundAmount.toFixed(2)),
+    refund_amount: normalizedAmount,
     currency: "INR",
     policy_reference: input.policyReference,
     status: "pending_human_approval",

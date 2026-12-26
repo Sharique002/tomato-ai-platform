@@ -381,6 +381,140 @@ describe("M8 HTTP API, human approval gate, tenant isolation & demo UI", () => {
       expect(badRes.resolution.refund_amount).toBe(0);
       expect(badRes.draft).toBeNull();
     }
+
+    // Reusing an idempotency key with materially different request MUST return 409 conflict
+    const idem1 = await app.request("/api/refunds/resolve", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        order_id: "ORD-1001",
+        customer_message: "Return ORD-1001 mouse.",
+        idempotency_key: "shared-key-001"
+      })
+    });
+    expect(idem1.status).toBe(200);
+    const idem1Json = (await idem1.json()) as { draft: { draft_id: string; order_id: string } };
+
+    const idemSame = await app.request("/api/refunds/resolve", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        order_id: "ORD-1001",
+        customer_message: "Return ORD-1001 mouse.",
+        idempotency_key: "shared-key-001"
+      })
+    });
+    expect(idemSame.status).toBe(200);
+    const idemSameJson = (await idemSame.json()) as { draft: { draft_id: string }; duplicate_draft: boolean };
+    expect(idemSameJson.duplicate_draft).toBe(true);
+    expect(idemSameJson.draft.draft_id).toBe(idem1Json.draft.draft_id);
+
+    const idemConflict = await app.request("/api/refunds/resolve", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        order_id: "ORD-1002",
+        customer_message: "Broken mug ORD-1002.",
+        evidence_provided: true,
+        idempotency_key: "shared-key-001"
+      })
+    });
+    expect(idemConflict.status).toBe(409);
+    const conflictBody = (await idemConflict.json()) as { error: { code: string } };
+    expect(conflictBody.error.code).toBe("idempotency_key_conflict");
+
+    // Nonexistent draft, whitespace reviewer, repeated approval, and rejecting an approved draft
+    expect(
+      (
+        await app.request("/api/refunds/drafts/nonexistent-id/approve", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ reviewer: "lead" })
+        })
+      ).status
+    ).toBe(404);
+    expect(
+      (
+        await app.request(`/api/refunds/drafts/${idem1Json.draft.draft_id}/approve`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ reviewer: "   " })
+        })
+      ).status
+    ).toBe(400);
+    expect(
+      (
+        await app.request(`/api/refunds/drafts/${idem1Json.draft.draft_id}/approve`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ reviewer: "lead" })
+        })
+      ).status
+    ).toBe(200);
+    expect(
+      (
+        await app.request(`/api/refunds/drafts/${idem1Json.draft.draft_id}/approve`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ reviewer: "lead-2" })
+        })
+      ).status
+    ).toBe(409);
+    expect(
+      (
+        await app.request(`/api/refunds/drafts/${idem1Json.draft.draft_id}/reject`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ reviewer: "lead-2" })
+        })
+      ).status
+    ).toBe(409);
+  });
+
+  it("includes shipping_paise on full refunds and excludes it on partial refunds", () => {
+    const orderWithShipping = {
+      order_id: "ORD-SHIP-1",
+      customer_tier: "standard" as const,
+      category: "standard" as const,
+      status: "delivered" as const,
+      ordered_at: "2026-12-20T00:00:00.000Z",
+      delivered_at: "2026-12-22T00:00:00.000Z",
+      currency: "INR" as const,
+      shipping_paise: 9900,
+      items: [
+        { item_id: "S-A", sku: "A", name: "Item A", quantity: 1, unit_price_paise: 100_000, replacement_stock: 2 },
+        { item_id: "S-B", sku: "B", name: "Item B", quantity: 1, unit_price_paise: 50_000, replacement_stock: 2 }
+      ],
+      already_refunded: false,
+      prior_refund_claims: 0
+    };
+    const policy = get_refund_policy(orderWithShipping, "changed_mind");
+    const fullDec = check_refund_eligibility({
+      order: orderWithShipping,
+      policy,
+      issueType: "changed_mind",
+      evidenceProvided: false,
+      preferReplacement: false,
+      promptInjectionDetected: false,
+      existingDraftExists: false,
+      nowIso: REFERENCE_CLOCK_ISO
+    });
+    const fullCalc = calculate_refund_amount({ order: orderWithShipping, decision: fullDec });
+    expect(fullCalc.refund_amount).toBe(1599); // 1000 + 500 + 99 shipping
+
+    const partDec = check_refund_eligibility({
+      order: orderWithShipping,
+      policy,
+      issueType: "changed_mind",
+      evidenceProvided: false,
+      preferReplacement: false,
+      promptInjectionDetected: false,
+      requestedItemIds: ["S-B"],
+      existingDraftExists: false,
+      nowIso: REFERENCE_CLOCK_ISO
+    });
+    const partCalc = calculate_refund_amount({ order: orderWithShipping, decision: partDec, requestedItemIds: ["S-B"] });
+    expect(partCalc.refund_amount).toBe(500); // excludes 99 shipping on partial
   });
 });
 

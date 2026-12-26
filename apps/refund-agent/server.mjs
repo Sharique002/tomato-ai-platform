@@ -66,7 +66,14 @@ export function createOfflineMockGatewayFetch() {
     const req = JSON.parse(String(init?.body ?? "{}")) ?? {};
     const userMsg = req.messages?.find((m) => m.role === "user")?.content ?? "";
     const jsonIdx = userMsg.indexOf("{");
-    const parsed = jsonIdx >= 0 ? JSON.parse(userMsg.slice(jsonIdx)) : { ticket_id: "TKT-MOCK", deterministic_facts: {} };
+    let parsed = { ticket_id: "TKT-MOCK", deterministic_facts: {} };
+    if (jsonIdx >= 0) {
+      try {
+        parsed = JSON.parse(userMsg.slice(jsonIdx));
+      } catch {
+        // Keep safe defaults if mock input was not JSON-delimited.
+      }
+    }
     const facts = parsed.deterministic_facts ?? {};
     const resolutionJson = {
       ticket_id: parsed.ticket_id,
@@ -117,17 +124,72 @@ function readBodyWithLimit(req, limitBytes) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
+
+    const failTooLarge = () => {
+      if (settled) return;
+      settled = true;
+      // Pause (do NOT destroy the socket!) so the server can cleanly flush HTTP 413.
+      req.pause();
+      req.removeAllListeners("data");
+      req.removeAllListeners("end");
+      reject(Object.assign(new Error("Request body exceeds 1 MiB limit."), { code: "payload_too_large" }));
+    };
+
+    const declaredLength = req.headers["content-length"];
+    if (typeof declaredLength === "string") {
+      const parsedLen = Number(declaredLength);
+      if (Number.isFinite(parsedLen) && parsedLen > limitBytes) {
+        failTooLarge();
+        return;
+      }
+    }
+
     req.on("data", (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > limitBytes) {
-        reject(Object.assign(new Error("Request body exceeds 1 MiB limit."), { code: "payload_too_large" }));
-        req.destroy();
+        failTooLarge();
         return;
       }
       chunks.push(chunk);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+function formatHostForUrl(host) {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+}
+
+function sendPayloadTooLarge(res, req) {
+  const body = JSON.stringify({
+    error: {
+      message: "Request body exceeds 1 MiB limit.",
+      type: "invalid_request_error",
+      code: "payload_too_large",
+      param: null
+    }
+  });
+  if (!res.headersSent) {
+    res.statusCode = 413;
+    res.setHeader("content-type", "application/json");
+    res.setHeader("content-length", String(Buffer.byteLength(body)));
+    res.setHeader("connection", "close");
+  }
+  res.end(body, () => {
+    // Allow brief drain so client receives HTTP 413 reliably before closing unread stream.
+    req.resume();
+    req.on("error", () => {});
   });
 }
 
@@ -135,7 +197,7 @@ export function createRefundNodeServer({ app, config }) {
   const server = http.createServer(async (req, res) => {
     try {
       const method = req.method || "GET";
-      const reqUrl = new URL(req.url || "/", `http://${config.host}:${config.port || 8788}`);
+      const reqUrl = new URL(req.url || "/", `http://${formatHostForUrl(config.host)}:${config.port || 8788}`);
 
       // Enrich /health response with active local runtime mode while preserving core payload.
       const headers = new Headers();
@@ -191,17 +253,20 @@ export function createRefundNodeServer({ app, config }) {
       }
       res.end(payload);
     } catch (err) {
-      const tooLarge = err && err.code === "payload_too_large";
+      if (err && err.code === "payload_too_large") {
+        sendPayloadTooLarge(res, req);
+        return;
+      }
       const body = JSON.stringify({
         error: {
-          message: tooLarge ? "Request body exceeds 1 MiB limit." : "Internal server error.",
-          type: tooLarge ? "invalid_request_error" : "api_error",
-          code: tooLarge ? "payload_too_large" : "internal_error",
+          message: "Internal server error.",
+          type: "api_error",
+          code: "internal_error",
           param: null
         }
       });
       if (!res.headersSent) {
-        res.statusCode = tooLarge ? 413 : 500;
+        res.statusCode = 500;
         res.setHeader("content-type", "application/json");
         res.setHeader("content-length", String(Buffer.byteLength(body)));
       }

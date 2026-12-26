@@ -128,10 +128,37 @@ export const IMPLEMENTED_CAPABILITIES = [
 ] as const;
 
 export const NOT_IMPLEMENTED_CAPABILITIES = [
-  "refund-resolution-agent",
   "embeddings-endpoint",
   "models-endpoint"
 ] as const;
+
+const MAX_EVAL_TEAM_BODY_BYTES = 16 * 1024;
+const MAX_CHAT_COMPLETION_BODY_BYTES = 1024 * 1024;
+const EVAL_TEAM_WINDOW_MS = 60_000;
+const DEFAULT_EVAL_TEAM_RPM_LIMIT = 30;
+const MAX_EVAL_RATE_BUCKETS = 1024;
+
+function exceedsByteLimit(text: string, limitBytes: number): boolean {
+  if (text.length > limitBytes) {
+    return true;
+  }
+  if (text.length * 3 <= limitBytes) {
+    return false;
+  }
+  return new TextEncoder().encode(text).byteLength > limitBytes;
+}
+
+function resolveClientRateKey(reqHeader: (name: string) => string | undefined): string {
+  const cfIp = reqHeader("cf-connecting-ip")?.trim();
+  if (cfIp && cfIp.length > 0 && cfIp.length <= 64) {
+    return cfIp;
+  }
+  const xff = reqHeader("x-forwarded-for")?.split(",")[0]?.trim();
+  if (xff && xff.length > 0 && xff.length <= 64) {
+    return xff;
+  }
+  return "global";
+}
 
 export interface CreateAppOptions {
   registry?: ProviderRegistry;
@@ -221,6 +248,40 @@ function findCostProfile(
 export function createApp(options: CreateAppOptions = {}) {
   const app = new Hono<GatewayHonoEnv>();
   const clock = options.clock ?? Date.now;
+  const evalTeamRateBuckets = new Map<string, { windowStartMs: number; count: number }>();
+
+  const checkEvalTeamRateLimit = (
+    key: string,
+    limit: number,
+    nowMs: number
+  ): { allowed: true; remaining: number; resetEpochSec: number } | { allowed: false; retryAfterSec: number; resetEpochSec: number } => {
+    const windowStartMs = Math.floor(nowMs / EVAL_TEAM_WINDOW_MS) * EVAL_TEAM_WINDOW_MS;
+    const resetEpochSec = Math.ceil((windowStartMs + EVAL_TEAM_WINDOW_MS) / 1000);
+    if (evalTeamRateBuckets.size >= MAX_EVAL_RATE_BUCKETS) {
+      for (const [k, v] of evalTeamRateBuckets) {
+        if (v.windowStartMs < windowStartMs) {
+          evalTeamRateBuckets.delete(k);
+        }
+      }
+      if (evalTeamRateBuckets.size >= MAX_EVAL_RATE_BUCKETS && !evalTeamRateBuckets.has(key)) {
+        const oldestKey = evalTeamRateBuckets.keys().next().value;
+        if (oldestKey !== undefined) {
+          evalTeamRateBuckets.delete(oldestKey);
+        }
+      }
+    }
+    const current = evalTeamRateBuckets.get(key);
+    if (!current || current.windowStartMs !== windowStartMs) {
+      evalTeamRateBuckets.set(key, { windowStartMs, count: 1 });
+      return { allowed: true, remaining: Math.max(0, limit - 1), resetEpochSec };
+    }
+    if (current.count >= limit) {
+      const retryAfterSec = Math.max(1, Math.ceil((windowStartMs + EVAL_TEAM_WINDOW_MS - nowMs) / 1000));
+      return { allowed: false, retryAfterSec, resetEpochSec };
+    }
+    current.count += 1;
+    return { allowed: true, remaining: Math.max(0, limit - current.count), resetEpochSec };
+  };
 
   let defaultCircuitBreaker = options.circuitBreaker;
   const defaultLatencyTracker = options.latencyTracker ?? new ProviderLatencyTracker();
@@ -401,6 +462,11 @@ export function createApp(options: CreateAppOptions = {}) {
   };
 
   app.use("*", requestIdMiddleware);
+  app.use("*", async (c, next) => {
+    c.header("x-content-type-options", "nosniff");
+    c.header("referrer-policy", "no-referrer");
+    await next();
+  });
 
   app.get("/", (c) => {
     const env = c.env ?? {};
@@ -410,7 +476,8 @@ export function createApp(options: CreateAppOptions = {}) {
     return c.json({
       service: "tomato-ai-gateway",
       version,
-      status: "phase_08_observability",
+      status: "phase_09_release_ready",
+      refundAgent: "standalone workspace @tomato-ai/refund-agent (consumes POST /v1/chat/completions over HTTP)",
       databaseConfigured: Boolean(
         options.teamRepository || resolveDatabaseConnectionString(env)
       ),
@@ -491,7 +558,56 @@ export function createApp(options: CreateAppOptions = {}) {
       );
     }
 
+    const evalRpmLimit = resolveBoundedInt(
+      env.EVAL_TEAM_RPM_LIMIT,
+      DEFAULT_EVAL_TEAM_RPM_LIMIT,
+      1,
+      600
+    );
+    const rateKey = resolveClientRateKey((name) => c.req.header(name));
+    const rateCheck = checkEvalTeamRateLimit(rateKey, evalRpmLimit, clock());
+    c.header("x-ratelimit-limit", String(evalRpmLimit));
+    c.header("x-ratelimit-reset", String(rateCheck.resetEpochSec));
+    if (!rateCheck.allowed) {
+      c.header("x-ratelimit-remaining", "0");
+      c.header("retry-after", String(rateCheck.retryAfterSec));
+      return c.json(
+        createOpenAiError(
+          "Too many evaluation team provisioning requests. Retry shortly.",
+          "rate_limit_error",
+          "eval_team_rate_limited"
+        ),
+        429
+      );
+    }
+    c.header("x-ratelimit-remaining", String(rateCheck.remaining));
+
+    const declaredEvalLen = c.req.header("content-length");
+    if (declaredEvalLen !== undefined) {
+      const parsedLen = Number(declaredEvalLen);
+      if (Number.isFinite(parsedLen) && parsedLen > MAX_EVAL_TEAM_BODY_BYTES) {
+        return c.json(
+          createOpenAiError(
+            "Eval team request body exceeds 16 KiB limit.",
+            "invalid_request_error",
+            "payload_too_large"
+          ),
+          413 as ContentfulStatusCode
+        );
+      }
+    }
+
     const rawText = await c.req.text();
+    if (exceedsByteLimit(rawText, MAX_EVAL_TEAM_BODY_BYTES)) {
+      return c.json(
+        createOpenAiError(
+          "Eval team request body exceeds 16 KiB limit.",
+          "invalid_request_error",
+          "payload_too_large"
+        ),
+        413 as ContentfulStatusCode
+      );
+    }
     let body: unknown = {};
     if (rawText.trim().length > 0) {
       try {
@@ -795,9 +911,40 @@ export function createApp(options: CreateAppOptions = {}) {
       policy: authResult.policy
     };
 
+    const declaredChatLen = c.req.header("content-length");
+    if (declaredChatLen !== undefined) {
+      const parsedLen = Number(declaredChatLen);
+      if (Number.isFinite(parsedLen) && parsedLen > MAX_CHAT_COMPLETION_BODY_BYTES) {
+        trace.record({ type: "request_validation_failed", metadata: { error_code: "payload_too_large" } });
+        flushTrace({ statusCode: 413, outcome: "error", errorCode: "payload_too_large" });
+        return c.json(
+          createOpenAiError(
+            "Request body exceeds 1 MiB limit.",
+            "invalid_request_error",
+            "payload_too_large"
+          ),
+          413 as ContentfulStatusCode
+        );
+      }
+    }
+
+    const rawBody = await c.req.text();
+    if (exceedsByteLimit(rawBody, MAX_CHAT_COMPLETION_BODY_BYTES)) {
+      trace.record({ type: "request_validation_failed", metadata: { error_code: "payload_too_large" } });
+      flushTrace({ statusCode: 413, outcome: "error", errorCode: "payload_too_large" });
+      return c.json(
+        createOpenAiError(
+          "Request body exceeds 1 MiB limit.",
+          "invalid_request_error",
+          "payload_too_large"
+        ),
+        413 as ContentfulStatusCode
+      );
+    }
+
     let body: unknown;
     try {
-      body = await c.req.json();
+      body = JSON.parse(rawBody);
     } catch {
       trace.record({ type: "request_validation_failed", metadata: { error_code: "invalid_json" } });
       flushTrace({ statusCode: 400, outcome: "error", errorCode: "invalid_json" });

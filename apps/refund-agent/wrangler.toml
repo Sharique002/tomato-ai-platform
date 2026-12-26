@@ -1,0 +1,20 @@
+name = "tomato-refund-agent"
+main = "src/worker.ts"
+compatibility_date = "2025-11-01"
+
+# Cloudflare Workers Free target for the M8 Refund-Resolution Reference Agent.
+# Pure Web-standard Hono app with ZERO Node.js dependencies and ZERO direct LLM provider keys.
+# Set GATEWAY_BASE_URL to the deployed HTTPS Tomato AI Gateway URL before deploying:
+#   npx wrangler deploy --env production --var GATEWAY_BASE_URL:https://<your-gateway>.workers.dev
+#
+# Caveat: Cloudflare Workers isolates are stateless/ephemeral across PoPs. Simulated refund
+# drafts in RefundWorkflowStore live in isolate memory only (no real payments or persistent DB yet).
+[vars]
+ALLOW_HTTP_GATEWAY = "false"
+
+[env.production]
+name = "tomato-refund-agent"
+
+[env.production.vars]
+ALLOW_HTTP_GATEWAY = "false"
+# GATEWAY_BASE_URL = "https://<REPLACE_WITH_TOMATO_GATEWAY_WORKERS_URL>"

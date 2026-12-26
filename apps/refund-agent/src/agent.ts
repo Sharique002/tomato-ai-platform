@@ -9,6 +9,7 @@ import type { OrderRecord, RefundPolicy } from "./fixtures";
 import type { TomatoGatewayClient } from "./gateway-client";
 import type { GatewayCallAudit, RefundAuditTicket, RefundWorkflowStore } from "./store";
 import {
+  DraftIdempotencyConflictError,
   calculate_refund_amount,
   check_refund_eligibility,
   classifyIssueType,
@@ -251,19 +252,32 @@ export async function runRefundResolutionWorkflow(params: {
     const idempotencyKey =
       params.request.idempotency_key?.trim() ||
       `${order.order_id}:${decision.resolution}:${calculation.amount_paise}`;
-    const draftRes = create_refund_draft(params.store, {
-      teamScopeKey: params.teamScopeKey,
-      ticketId,
-      orderId: order.order_id,
-      resolution: decision.resolution,
-      refundAmount: calculation.refund_amount,
-      policyReference: decision.policy_reference,
-      idempotencyKey,
-      nowIso
-    });
-    draft = draftRes.draft;
-    duplicateDraft = draftRes.duplicate;
-    workflowSteps.push(duplicateDraft ? "reuse_existing_refund_draft" : "create_refund_draft");
+    try {
+      const draftRes = create_refund_draft(params.store, {
+        teamScopeKey: params.teamScopeKey,
+        ticketId,
+        orderId: order.order_id,
+        resolution: decision.resolution,
+        refundAmount: calculation.refund_amount,
+        policyReference: decision.policy_reference,
+        idempotencyKey,
+        nowIso
+      });
+      draft = draftRes.draft;
+      duplicateDraft = draftRes.duplicate;
+      workflowSteps.push(duplicateDraft ? "reuse_existing_refund_draft" : "create_refund_draft");
+    } catch (err) {
+      if (err instanceof DraftIdempotencyConflictError) {
+        return {
+          ok: false,
+          status: 409,
+          error_code: err.code,
+          error_message: err.message,
+          request_id: gw.headers.requestId
+        };
+      }
+      throw err;
+    }
   }
 
   // Step 9: Audit snapshot (never stores raw API keys or raw customer message PII)
