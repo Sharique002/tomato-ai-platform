@@ -21,7 +21,11 @@ import {
 } from "@tomato-ai/db";
 import { z } from "zod";
 import { defaultEvalMockRunner, type EvalMockRunner } from "./evals/mock-runner";
-import { runFourWayEvaluation, type ExecuteLiveEvalFn } from "./evals/runner";
+import {
+  EvalRunExecutionError,
+  runFourWayEvaluation,
+  type ExecuteLiveEvalFn
+} from "./evals/runner";
 import type { GatewayBindings, GatewayHonoEnv } from "./env";
 import { compileResponseJsonSchema } from "./guardrails/json-schema";
 import { PromptRenderError, validatePromptTemplateDefinition } from "./prompts/renderer";
@@ -66,6 +70,9 @@ function handleEvalError(err: unknown): { status: ContentfulStatusCode; body: Op
   if (err instanceof EvalRepositoryError) {
     if (err.code === "dataset_not_found" || err.code === "eval_run_not_found") {
       return { status: 404, body: createOpenAiError(err.message, "not_found_error", err.code) };
+    }
+    if (err.code === "dataset_case_limit_exceeded") {
+      return { status: 400, body: createOpenAiError(err.message, "invalid_request_error", err.code) };
     }
     return { status: 409, body: createOpenAiError(err.message, "invalid_request_error", err.code) };
   }
@@ -406,27 +413,52 @@ export function registerM6Routes(params: {
       caseLimit: req.case_limit,
       createdBy: ctx.auth.apiKeyId
     });
-    const out = await runFourWayEvaluation({
-      env,
-      authHeader,
-      baseRequestId: c.get("requestId"),
-      teamId: ctx.auth.teamId,
-      teamPolicy: ctx.auth.policy,
-      evalRepo: ctx.evalRepo,
-      run,
-      datasetId: datasetData.dataset.id,
-      cases,
-      versionA: verA.version,
-      versionB: verB.version,
-      modelA: req.model_a,
-      modelB: req.model_b,
-      mode: req.mode,
-      temperature: req.temperature,
-      maxCompletionTokens: req.max_completion_tokens,
-      executeLiveEval,
-      mockRunner
-    });
-    return c.json(out, 201);
+    try {
+      const out = await runFourWayEvaluation({
+        env,
+        authHeader,
+        baseRequestId: c.get("requestId"),
+        teamId: ctx.auth.teamId,
+        teamPolicy: ctx.auth.policy,
+        evalRepo: ctx.evalRepo,
+        run,
+        datasetId: datasetData.dataset.id,
+        cases,
+        versionA: verA.version,
+        versionB: verB.version,
+        modelA: req.model_a,
+        modelB: req.model_b,
+        mode: req.mode,
+        temperature: req.temperature,
+        maxCompletionTokens: req.max_completion_tokens,
+        executeLiveEval,
+        mockRunner
+      });
+      return c.json(out, 201);
+    } catch (err) {
+      if (!(err instanceof EvalRunExecutionError && err.finalized)) {
+        await ctx.evalRepo
+          .completeRun({
+            teamId: ctx.auth.teamId,
+            runId: run.id,
+            status: "failed",
+            summary: {
+              combinations: [],
+              error_code: "eval_run_failed",
+              error_message: "Evaluation run terminated due to an internal error."
+            }
+          })
+          .catch(() => {});
+      }
+      return c.json(
+        createOpenAiError(
+          "Evaluation run failed before completion.",
+          "api_error",
+          "eval_run_failed"
+        ),
+        500
+      );
+    }
   });
 
   app.get("/api/eval/runs/:id", async (c) => {

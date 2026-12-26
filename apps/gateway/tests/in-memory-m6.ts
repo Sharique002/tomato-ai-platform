@@ -1,7 +1,8 @@
-import type {
-  PromptDeploymentContract,
-  PromptTemplateContract,
-  PromptVersionContract
+import {
+  MAX_EVAL_CASES_PER_DATASET,
+  type PromptDeploymentContract,
+  type PromptTemplateContract,
+  type PromptVersionContract
 } from "@tomato-ai/contracts";
 import {
   EvalRepositoryError,
@@ -209,12 +210,20 @@ export function createInMemoryEvalRepo(): EvalRepository {
         throw new EvalRepositoryError("dataset_not_found", "Dataset not found.");
       }
       const list = cases.get(datasetId) ?? [];
-      const created: EvalDatasetCaseRecord[] = [];
+      if (list.length + inputs.length > MAX_EVAL_CASES_PER_DATASET) {
+        throw new EvalRepositoryError(
+          "dataset_case_limit_exceeded",
+          `Dataset cannot exceed ${MAX_EVAL_CASES_PER_DATASET} cases (existing: ${list.length}, attempted: ${inputs.length}).`
+        );
+      }
+      const seenKeys = new Set(list.map((c) => c.case_key));
+      const staged: EvalDatasetCaseRecord[] = [];
       for (const item of inputs) {
-        if (list.some((c) => c.case_key === item.case_key)) {
+        if (seenKeys.has(item.case_key)) {
           throw new EvalRepositoryError("dataset_case_conflict", `Duplicate case_key "${item.case_key}".`);
         }
-        const rec: EvalDatasetCaseRecord = {
+        seenKeys.add(item.case_key);
+        staged.push({
           id: crypto.randomUUID(),
           team_id: teamId,
           dataset_id: datasetId,
@@ -225,12 +234,10 @@ export function createInMemoryEvalRepo(): EvalRepository {
           rule: item.rule,
           metadata: structuredClone(item.metadata),
           created_at: new Date().toISOString()
-        };
-        list.push(rec);
-        created.push(rec);
+        });
       }
-      cases.set(datasetId, list);
-      return structuredClone(created);
+      cases.set(datasetId, [...list, ...staged]);
+      return structuredClone(staged);
     },
     async createRun(input) {
       const r: EvalRunRecord = {
@@ -285,14 +292,17 @@ export function createInMemoryEvalRepo(): EvalRepository {
         created_at: new Date().toISOString()
       };
       const list = results.get(input.runId) ?? [];
+      if (list.some((r) => r.case_id === input.caseId && r.combination_key === input.combinationKey)) {
+        throw new Error("Duplicate eval result for run/case/combination.");
+      }
       list.push(rec);
       results.set(input.runId, list);
       return structuredClone(rec);
     },
     async completeRun(input) {
       const r = runs.get(input.runId);
-      if (!r || r.team_id !== input.teamId) {
-        throw new EvalRepositoryError("eval_run_not_found", "Eval run not found.");
+      if (!r || r.team_id !== input.teamId || r.status !== "running") {
+        throw new EvalRepositoryError("eval_run_not_found", "Eval run not found or already finalized.");
       }
       const updated: EvalRunRecord = {
         ...r,

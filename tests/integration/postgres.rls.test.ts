@@ -15,6 +15,7 @@ import {
   withTenantTransaction
 } from "@tomato-ai/db";
 import { createApp } from "../../apps/gateway/src/app";
+import { EvalRunExecutionError, runFourWayEvaluation } from "../../apps/gateway/src/evals/runner";
 
 const appDatabaseUrl = process.env.TEST_APP_DATABASE_URL;
 const adminDatabaseUrl = process.env.TEST_ADMIN_DATABASE_URL;
@@ -1093,5 +1094,102 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
     expect(teamARun?.results).toHaveLength(4);
     expect(teamARun?.run.summary.combinations?.find((c) => c.combination_key === "C")?.accuracy_pct).toBe(100);
     expect(teamARun?.run.summary.combinations?.find((c) => c.combination_key === "A")?.accuracy_pct).toBe(0);
+
+    // 5. M6.1: Verify immutability TRIGGER itself via authorized owner connection (SQLSTATE 55000)
+    if (adminDatabaseUrl) {
+      const admin = new pg.Client({ connectionString: adminDatabaseUrl });
+      await admin.connect();
+      try {
+        await expect(
+          admin.query("UPDATE prompt_versions SET system_template = 'trigger-tampered' WHERE id = $1", [v1Created.version.id])
+        ).rejects.toMatchObject({ code: "55000" });
+        const verifyRow = await admin.query<{ system_template: string }>(
+          "SELECT system_template FROM prompt_versions WHERE id = $1",
+          [v1Created.version.id]
+        );
+        expect(verifyRow.rows[0]?.system_template).toBe("SYS_PG_V1");
+      } finally {
+        await admin.end();
+      }
+    }
+
+    // 6. M6.1: Transactional & concurrent 50-case dataset limit via tomato_app
+    const dsLimit = await evalRepo.createDataset({ teamId: teamA.teamId, name: "pg-limit-50", description: "", metadata: {} });
+    const makePgCases = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        case_key: `${prefix}_${i + 1}`,
+        rule: "exact_normalized" as const,
+        variables: { id: String(i + 1) },
+        expected_output: "ok",
+        metadata: {}
+      }));
+    await evalRepo.addDatasetCases(teamA.teamId, dsLimit.id, makePgCases("base", 40));
+    const [race1, race2] = await Promise.allSettled([
+      evalRepo.addDatasetCases(teamA.teamId, dsLimit.id, makePgCases("race_a", 10)),
+      evalRepo.addDatasetCases(teamA.teamId, dsLimit.id, makePgCases("race_b", 10))
+    ]);
+    expect([race1.status, race2.status].filter((st) => st === "fulfilled")).toHaveLength(1);
+    expect([race1.status, race2.status].filter((st) => st === "rejected")).toHaveLength(1);
+    const rejectedReason = race1.status === "rejected" ? race1.reason : (race2 as PromiseRejectedResult).reason;
+    expect((rejectedReason as { code?: string }).code).toBe("dataset_case_limit_exceeded");
+    const afterRace = await evalRepo.getDatasetWithCases(teamA.teamId, dsLimit.id);
+    expect(afterRace?.cases).toHaveLength(50);
+
+    await expect(
+      evalRepo.addDatasetCases(teamA.teamId, dsLimit.id, makePgCases("extra", 1))
+    ).rejects.toMatchObject({ code: "dataset_case_limit_exceeded" });
+
+    // 7. M6.1: Failed evaluation run transitions to status='failed', sets completed_at, and preserves combo A result in PG16
+    const pActive = await promptRepo.getActivePromptVersion(teamA.teamId, "refund_pg");
+    const dsOne = await evalRepo.getDatasetWithCases(teamA.teamId, ds.id);
+    const failingRun = await evalRepo.createRun({
+      teamId: teamA.teamId,
+      datasetId: ds.id,
+      promptId: pActive!.prompt.id,
+      versionAId: pActive!.version.id,
+      versionA: pActive!.version.version,
+      versionBId: pActive!.version.id,
+      versionB: pActive!.version.version,
+      modelA: "groq/openai/gpt-oss-20b",
+      modelB: "cloudflare-workers-ai/@cf/zai-org/glm-4.7-flash",
+      executionMode: "mock",
+      caseLimit: 1
+    });
+    const flakyPgRepo = {
+      ...evalRepo,
+      async recordResult(input: Parameters<typeof evalRepo.recordResult>[0]) {
+        if (input.combinationKey === "B") {
+          throw new Error("simulated PG persistence failure");
+        }
+        return evalRepo.recordResult(input);
+      }
+    };
+    await expect(
+      runFourWayEvaluation({
+        env,
+        authHeader: `Bearer ${teamA.apiKey}`,
+        baseRequestId: "pg-m61-fail",
+        teamId: teamA.teamId,
+        teamPolicy: teamA.policy,
+        evalRepo: flakyPgRepo,
+        run: failingRun,
+        datasetId: ds.id,
+        cases: dsOne!.cases,
+        versionA: pActive!.version,
+        versionB: pActive!.version,
+        modelA: "groq/openai/gpt-oss-20b",
+        modelB: "cloudflare-workers-ai/@cf/zai-org/glm-4.7-flash",
+        mode: "mock",
+        executeLiveEval: async () => { throw new Error("unused"); },
+        mockRunner: async () => ({ outputText: "refund approved", latencyMs: 50, provider: "groq" })
+      })
+    ).rejects.toBeInstanceOf(EvalRunExecutionError);
+
+    const failedCheck = await evalRepo.getRunWithResults(teamA.teamId, failingRun.id);
+    expect(failedCheck?.run.status).toBe("failed");
+    expect(failedCheck?.run.completed_at).not.toBeNull();
+    expect(failedCheck?.run.summary.error_code).toBe("eval_run_failed");
+    expect(failedCheck?.results).toHaveLength(1);
+    expect(failedCheck?.results[0]?.combination_key).toBe("A");
   });
 });

@@ -1,11 +1,12 @@
-import type {
-  EvalCaseInput,
-  EvalCombinationKey,
-  EvalCombinationSummary,
-  EvalExecutionMode,
-  EvalRule,
-  PromptVariableValue,
-  ProviderId
+import {
+  MAX_EVAL_CASES_PER_DATASET,
+  type EvalCaseInput,
+  type EvalCombinationKey,
+  type EvalCombinationSummary,
+  type EvalExecutionMode,
+  type EvalRule,
+  type PromptVariableValue,
+  type ProviderId
 } from "@tomato-ai/contracts";
 import { createPgClientRunner, withTenantTransaction, type DbRunner } from "./client";
 
@@ -15,6 +16,7 @@ export class EvalRepositoryError extends Error {
       | "dataset_not_found"
       | "dataset_already_exists"
       | "dataset_case_conflict"
+      | "dataset_case_limit_exceeded"
       | "eval_run_not_found",
     message: string
   ) {
@@ -62,7 +64,11 @@ export interface EvalRunRecord {
   readonly execution_mode: EvalExecutionMode;
   readonly status: "running" | "completed" | "failed";
   readonly case_limit: number;
-  readonly summary: { combinations?: EvalCombinationSummary[] };
+  readonly summary: {
+    combinations?: EvalCombinationSummary[];
+    error_code?: string;
+    error_message?: string;
+  };
   readonly created_by: string | null;
   readonly created_at: string;
   readonly completed_at: string | null;
@@ -161,7 +167,11 @@ export interface EvalRepository {
     teamId: string;
     runId: string;
     status: "completed" | "failed";
-    summary: { combinations: EvalCombinationSummary[] };
+    summary: {
+      combinations: EvalCombinationSummary[];
+      error_code?: string;
+      error_message?: string;
+    };
   }): Promise<EvalRunRecord>;
   getRunWithResults(
     teamId: string,
@@ -339,6 +349,17 @@ export function createEvalRepository(run: DbRunner): EvalRepository {
           if (!dRes.rows[0]) {
             throw new EvalRepositoryError("dataset_not_found", "Evaluation dataset was not found.");
           }
+          const countRes = await tx.query<{ count: number }>(
+            `SELECT COUNT(*)::integer AS count FROM eval_dataset_cases WHERE team_id = $1 AND dataset_id = $2`,
+            [teamId, datasetId]
+          );
+          const existingCount = Number(countRes.rows[0]?.count ?? 0);
+          if (existingCount + cases.length > MAX_EVAL_CASES_PER_DATASET) {
+            throw new EvalRepositoryError(
+              "dataset_case_limit_exceeded",
+              `Dataset cannot exceed ${MAX_EVAL_CASES_PER_DATASET} cases (existing: ${existingCount}, attempted: ${cases.length}).`
+            );
+          }
           const inserted: EvalDatasetCaseRecord[] = [];
           for (const item of cases) {
             try {
@@ -463,7 +484,7 @@ export function createEvalRepository(run: DbRunner): EvalRepository {
         return withTenantTransaction(client, input.teamId, async (tx) => {
           const res = await tx.query<Record<string, unknown>>(
             `UPDATE eval_runs SET status = $3, summary = $4::jsonb, completed_at = NOW()
-              WHERE team_id = $1 AND id = $2
+              WHERE team_id = $1 AND id = $2 AND status = 'running'
               RETURNING id, team_id, dataset_id, prompt_id, version_a_id, version_a, version_b_id, version_b,
                         model_a, model_b, execution_mode, status, case_limit, summary, created_by, created_at, completed_at`,
             [input.teamId, input.runId, input.status, JSON.stringify(input.summary)]

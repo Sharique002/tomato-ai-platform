@@ -57,8 +57,25 @@ export interface PromptVersionRef {
   readonly variable_schema: Parameters<typeof renderPromptMessages>[0]["variableSchema"];
 }
 
+export class EvalRunExecutionError extends Error {
+  constructor(
+    readonly runId: string,
+    readonly finalized: boolean,
+    readonly code: string,
+    message: string
+  ) {
+    super(message);
+    this.name = "EvalRunExecutionError";
+  }
+}
+
 function sanitizeErr(raw: string): string {
-  return redactTextPii(raw).text.slice(0, 512);
+  return redactTextPii(raw)
+    .text
+    .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]")
+    .replace(/\b(?:tmt|gsk)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_SECRET]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_SECRET]")
+    .slice(0, 512);
 }
 
 /**
@@ -115,7 +132,9 @@ export async function runFourWayEvaluation(params: {
 
   const allResults: EvalResultRecord[] = [];
   const summaries: EvalCombinationSummary[] = [];
+  let finalized = false;
 
+  try {
   for (const combo of matrix) {
     const samples: CombinationCaseMetricSample[] = [];
     const resolvedModel = resolveProviderAndModel(combo.model);
@@ -200,7 +219,18 @@ export async function runFourWayEvaluation(params: {
 
       if (mode === "live") {
         const evalReqId = `${baseRequestId.slice(0, 96)}:ev:${combo.key}:${tc.case_key}`.slice(0, 128);
-        const liveOut = await executeLiveEval({ env, authHeader, requestId: evalReqId, body: chatParsed.data });
+        let liveOut: LiveEvalChatResult;
+        try {
+          liveOut = await executeLiveEval({ env, authHeader, requestId: evalReqId, body: chatParsed.data });
+        } catch (err) {
+          await pushError(
+            tc.id,
+            "live_eval_exception",
+            err instanceof Error ? err.message : "Live evaluation execution failed.",
+            { provider: defaultProvider, latencySource: "measured", costSource: "unavailable" }
+          );
+          continue;
+        }
         if (!liveOut.ok || liveOut.outputText === null) {
           await pushError(tc.id, liveOut.errorCode ?? "provider_error", liveOut.errorMessage ?? "Live eval generation failed.", {
             provider: liveOut.provider ?? defaultProvider,
@@ -364,5 +394,30 @@ export async function runFourWayEvaluation(params: {
     status: "completed",
     summary: { combinations: summaries }
   });
+  finalized = true;
   return { run: completedRun, results: allResults };
+  } catch (err) {
+    const errorCode = "eval_run_failed";
+    const errorMessage = sanitizeErr(
+      err instanceof Error ? err.message : "Evaluation run failed unexpectedly."
+    );
+    if (!finalized) {
+      try {
+        await evalRepo.completeRun({
+          teamId,
+          runId: run.id,
+          status: "failed",
+          summary: {
+            combinations: summaries,
+            error_code: errorCode,
+            error_message: errorMessage
+          }
+        });
+        finalized = true;
+      } catch {
+        // Do not mask the primary failure if marking the run failed also encounters a DB error.
+      }
+    }
+    throw new EvalRunExecutionError(run.id, finalized, errorCode, errorMessage);
+  }
 }
