@@ -1,0 +1,6 @@
+# Copy to `.dev.vars` for local Wrangler development. NEVER commit `.dev.vars`.
+ENVIRONMENT=development
+SERVICE_VERSION=0.1.0
+GROQ_API_KEY=<REPLACE_WITH_GROQ_API_KEY>
+TOMATO_API_KEY_PEPPER=<REPLACE_WITH_LOCAL_RANDOM_SECRET>
+# Local database password remains in /home/shari/tomato-ai-lab/.env.local

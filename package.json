@@ -1,0 +1,27 @@
+{
+  "name": "tomato-ai-platform",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OpenAI-compatible LLM gateway foundation for 40 product teams (zero-cost development architecture)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0",
+    "npm": ">=10.0.0"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:gateway": "npm --workspace=@tomato-ai/gateway run dev",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:workspaces": "npm run test --workspaces --if-present",
+    "check:gateway-bundle": "npm --workspace=@tomato-ai/gateway run dry-run"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

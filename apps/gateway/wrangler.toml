@@ -1,0 +1,11 @@
+name = "tomato-ai-gateway"
+main = "src/index.ts"
+compatibility_date = "2025-11-01"
+
+[vars]
+ENVIRONMENT = "development"
+SERVICE_VERSION = "0.1.0"
+
+# Enable once a Cloudflare account is configured for Workers AI execution:
+# [ai]
+# binding = "AI"
