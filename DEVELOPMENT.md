@@ -5,11 +5,11 @@
 - **Node.js:** `22` (`>=22.19.0`; pinned in `.node-version`)
 - **npm:** `>=10.0.0`
 - **WSL2 / Ubuntu 24.04** (recommended on Windows 11)
-- **Docker Engine** (only needed for the local PostgreSQL + pgvector lab)
+- **Docker Engine** (for the Phase 00-B local PostgreSQL + pgvector lab)
 
 ## Local Database Preservation (Phase 00-B)
 
-The local PostgreSQL 16 + `pgvector 1.0.0` environment is maintained separately in:
+The local PostgreSQL 16 + `pgvector 1.0.0` environment lives separately in:
 
 - Directory: `/home/shari/tomato-ai-lab`
 - Container: `tomato-ai-pgvector` (`pgvector/pgvector:pg16`)
@@ -27,32 +27,54 @@ cd /home/shari/tomato-ai-platform
 npm install
 ```
 
-Optional local environment template files (never commit populated copies):
+### Local Gateway Secrets (`.dev.vars`)
 
-- Root: copy `.env.example` to `.env.local` only if needed for future scripts.
-- Gateway: copy `apps/gateway/.dev.vars.example` to `apps/gateway/.dev.vars` when configuring Wrangler local secrets.
+To test the Worker locally against real providers, copy the template and fill in your free-tier credentials locally (`.dev.vars` is ignored by Git):
+
+```bash
+cp apps/gateway/.dev.vars.example apps/gateway/.dev.vars
+```
+
+Required variables:
+- `GROQ_API_KEY` — Groq free-tier API key
+- `CLOUDFLARE_ACCOUNT_ID` — Cloudflare account ID
+- `CLOUDFLARE_API_TOKEN` — Cloudflare API token with Workers AI permission
+- `ENABLE_EVAL_ENDPOINTS` — leave `false` unless explicitly testing `GET /api/eval/providers`
 
 ## Common Commands
 
 | Command | Purpose |
 |---|---|
 | `npm run typecheck` | Runs `tsc --noEmit` across all workspaces |
-| `npm run test` | Runs Vitest unit and API contract tests once |
+| `npm run test` | Runs Vitest unit, SSE, and contract tests (mocked `fetch`; zero quota spent) |
+| `npm run test:live` | Opt-in live smoke tests (`RUN_LIVE_PROVIDER_TESTS=true` required) |
 | `npm run test:watch` | Runs Vitest in watch mode |
 | `npm run dev:gateway` | Starts `wrangler dev --local` for `apps/gateway` |
 | `npm run check:gateway-bundle` | Runs `wrangler deploy --dry-run` into `.wrangler/dry-run` (no deployment) |
 
-## Verifying Foundation Health
+## Opt-In Live Provider Smoke Tests
 
-Run the verification suite locally before committing:
+CI and `npm run test` **never** call live providers. To run a minimal manual smoke test locally against your own credentials:
 
 ```bash
-npm run typecheck
-npm run test
+RUN_LIVE_PROVIDER_TESTS=true \
+GROQ_API_KEY=... \
+CLOUDFLARE_ACCOUNT_ID=... \
+CLOUDFLARE_API_TOKEN=... \
+npm run test:live
 ```
+
+Running without `RUN_LIVE_PROVIDER_TESTS=true` skips all live tests safely.
+
+## Production Secrets Deployment (Later Phase)
+
+When deploying to Cloudflare Workers, configure secrets via `wrangler secret put` — never place real keys in `wrangler.toml`:
+
+- `wrangler secret put GROQ_API_KEY`
+- `wrangler secret put CLOUDFLARE_ACCOUNT_ID`
+- `wrangler secret put CLOUDFLARE_API_TOKEN`
 
 ## Security Checklist Before Committing
 
 - Confirm `git status` contains no `.env`, `.env.local`, `.dev.vars`, keys, or `.wrangler/` output.
-- Never paste real database passwords, Groq API keys, or Cloudflare tokens into code, tests, docs, or commit messages.
-- Keep `wrangler.toml` free of account IDs or secrets.
+- Never paste database passwords, Groq keys, Cloudflare tokens, or `Authorization` headers into code, tests, docs, logs, or commits.

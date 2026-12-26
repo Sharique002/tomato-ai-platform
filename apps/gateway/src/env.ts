@@ -4,7 +4,15 @@ import type { WorkersAiBinding } from "@tomato-ai/providers";
 export interface GatewayBindings {
   ENVIRONMENT?: string;
   SERVICE_VERSION?: string;
+  ENABLE_EVAL_ENDPOINTS?: string;
   GROQ_API_KEY?: string;
+  GROQ_BASE_URL?: string;
+  GROQ_MODEL?: string;
+  CLOUDFLARE_ACCOUNT_ID?: string;
+  CLOUDFLARE_API_TOKEN?: string;
+  CLOUDFLARE_AI_BASE_URL?: string;
+  CLOUDFLARE_WORKERS_AI_MODEL?: string;
+  PROVIDER_TIMEOUT_MS?: string;
   AI?: WorkersAiBinding;
 }
 
@@ -29,4 +37,19 @@ export function resolveGatewayEnvironment(
     return raw;
   }
   return "development";
+}
+
+export function isEvalEndpointsEnabled(raw: string | undefined): boolean {
+  return raw === "true";
+}
+
+export function resolveTimeoutMs(raw: string | undefined): number {
+  if (!raw) {
+    return 30_000;
+  }
+  const parsed = Number(raw);
+  if (Number.isInteger(parsed) && parsed > 0 && parsed <= 120_000) {
+    return parsed;
+  }
+  return 30_000;
 }

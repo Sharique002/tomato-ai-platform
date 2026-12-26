@@ -1,6 +1,8 @@
 import { z } from "zod";
 
-export const ProviderIdSchema = z.enum(["groq", "cloudflare-workers-ai"]);
+export const SUPPORTED_PROVIDER_IDS = ["groq", "cloudflare-workers-ai"] as const;
+
+export const ProviderIdSchema = z.enum(SUPPORTED_PROVIDER_IDS);
 export type ProviderId = z.infer<typeof ProviderIdSchema>;
 
 export const ProviderCapabilitiesSchema = z.object({
@@ -14,7 +16,14 @@ export type ProviderCapabilities = z.infer<typeof ProviderCapabilitiesSchema>;
 
 export const ProviderHealthStatusSchema = z.object({
   provider: ProviderIdSchema,
-  status: z.enum(["healthy", "degraded", "unavailable", "not_implemented"]),
+  status: z.enum([
+    "healthy",
+    "degraded",
+    "unavailable",
+    "configured",
+    "unconfigured",
+    "not_implemented"
+  ]),
   latencyMs: z.number().nonnegative().optional(),
   detail: z.string().optional()
 });
@@ -23,6 +32,24 @@ export type ProviderHealthStatus = z.infer<typeof ProviderHealthStatusSchema>;
 export const TokenUsageSchema = z.object({
   prompt_tokens: z.number().int().nonnegative(),
   completion_tokens: z.number().int().nonnegative(),
-  total_tokens: z.number().int().nonnegative()
+  total_tokens: z.number().int().nonnegative(),
+  prompt_tokens_details: z.record(z.string(), z.unknown()).optional(),
+  completion_tokens_details: z.record(z.string(), z.unknown()).optional()
 });
 export type TokenUsage = z.infer<typeof TokenUsageSchema>;
+
+/**
+ * Provider-specific metering metadata kept separate from standard OpenAI token usage.
+ */
+export const ProviderMeteringMetadataSchema = z.object({
+  neurons: z.number().nonnegative().optional(),
+  rawUsage: z.record(z.string(), z.unknown()).optional()
+});
+export type ProviderMeteringMetadata = z.infer<
+  typeof ProviderMeteringMetadataSchema
+>;
+
+export const EvalProvidersResponseSchema = z.object({
+  providers: z.array(ProviderIdSchema)
+});
+export type EvalProvidersResponse = z.infer<typeof EvalProvidersResponseSchema>;

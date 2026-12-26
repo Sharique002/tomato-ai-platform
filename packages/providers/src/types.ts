@@ -6,12 +6,13 @@ import type {
   ProviderCapabilities,
   ProviderHealthStatus,
   ProviderId,
+  ProviderMeteringMetadata,
   TenantContext
 } from "@tomato-ai/contracts";
 
 /**
- * Runtime-agnostic structural subset of standard AbortSignal so shared packages
- * avoid depending on DOM or Node-only global type definitions.
+ * Runtime-agnostic structural subset of standard AbortSignal so callers in
+ * Node.js 22 and Cloudflare Workers stay decoupled from DOM-only globals.
  */
 export interface AbortSignalLike {
   readonly aborted: boolean;
@@ -34,11 +35,23 @@ export interface ProviderResultMetadata {
   readonly provider: ProviderId;
   readonly upstreamRequestId?: string;
   readonly latencyMs: number;
+  readonly metering?: ProviderMeteringMetadata;
+  readonly reasoningPresent?: boolean;
+  readonly reasoningOnly?: boolean;
 }
 
 export interface ProviderAdapterResult<T> {
   readonly data: T;
   readonly meta: ProviderResultMetadata;
+}
+
+export interface ProviderStreamResult {
+  readonly stream: ReadableStream<Uint8Array>;
+  readonly meta: ProviderResultMetadata;
+}
+
+export interface ProviderAdapterOptions {
+  readonly fetchImpl?: typeof fetch;
 }
 
 export interface BaseProviderAdapter {
@@ -52,6 +65,10 @@ export interface LlmProviderAdapter extends BaseProviderAdapter {
     request: ChatCompletionRequest,
     context: ProviderRequestContext
   ): Promise<ProviderAdapterResult<ChatCompletionResponse>>;
+  chatCompletionStream(
+    request: ChatCompletionRequest,
+    context: ProviderRequestContext
+  ): Promise<ProviderStreamResult>;
 }
 
 export interface EmbeddingProviderAdapter extends BaseProviderAdapter {

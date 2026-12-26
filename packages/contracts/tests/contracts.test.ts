@@ -1,20 +1,23 @@
 import { describe, expect, it } from "vitest";
 import {
+  ChatCompletionChunkSchema,
   ChatCompletionRequestSchema,
   ChatCompletionResponseSchema,
   EmbeddingRequestSchema,
   EmbeddingResponseSchema,
+  EvalProvidersResponseSchema,
   HealthResponseSchema,
   ModelListResponseSchema,
   OpenAiErrorEnvelopeSchema,
   TenantContextSchema,
-  createOpenAiError
+  createOpenAiError,
+  resolveMaxCompletionTokens
 } from "../src/index";
 
 describe("@tomato-ai/contracts", () => {
   it("validates a minimal chat completion request and defaults stream to false", () => {
     const parsed = ChatCompletionRequestSchema.parse({
-      model: "llama-3.1-8b-instant",
+      model: "openai/gpt-oss-20b",
       messages: [{ role: "user", content: "Hello Tomato AI" }]
     });
 
@@ -22,40 +25,196 @@ describe("@tomato-ai/contracts", () => {
     expect(parsed.messages).toHaveLength(1);
   });
 
+  it("supports system, user, assistant (nullable content + tool_calls), and tool messages", () => {
+    const parsed = ChatCompletionRequestSchema.safeParse({
+      model: "openai/gpt-oss-20b",
+      messages: [
+        { role: "system", content: "You are a helpful gateway assistant." },
+        { role: "user", content: "What is the weather in Bengaluru?" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_weather_1",
+              type: "function",
+              function: {
+                name: "get_weather",
+                arguments: '{"city":"Bengaluru"}'
+              }
+            }
+          ]
+        },
+        {
+          role: "tool",
+          tool_call_id: "call_weather_1",
+          content: '{"temp_c":24}'
+        }
+      ],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "get_weather",
+            description: "Fetch weather for a city.",
+            parameters: {
+              type: "object",
+              properties: { city: { type: "string" } },
+              required: ["city"]
+            }
+          }
+        }
+      ],
+      tool_choice: { type: "function", function: { name: "get_weather" } },
+      parallel_tool_calls: false,
+      stream: true,
+      stream_options: { include_usage: true },
+      stop: ["DONE"]
+    });
+
+    expect(parsed.success).toBe(true);
+  });
+
+  it("validates tool_choice variants and rejects invalid tool references or empty tool_call_id", () => {
+    const baseTool = {
+      type: "function" as const,
+      function: {
+        name: "lookup",
+        parameters: { type: "object", properties: {} }
+      }
+    };
+
+    for (const toolChoice of ["auto", "none", "required"] as const) {
+      expect(
+        ChatCompletionRequestSchema.safeParse({
+          model: "openai/gpt-oss-20b",
+          messages: [{ role: "user", content: "hi" }],
+          tools: [baseTool],
+          tool_choice: toolChoice
+        }).success
+      ).toBe(true);
+    }
+
+    expect(
+      ChatCompletionRequestSchema.safeParse({
+        model: "openai/gpt-oss-20b",
+        messages: [{ role: "user", content: "hi" }],
+        tool_choice: "required"
+      }).success
+    ).toBe(false);
+
+    expect(
+      ChatCompletionRequestSchema.safeParse({
+        model: "openai/gpt-oss-20b",
+        messages: [{ role: "user", content: "hi" }],
+        tools: [baseTool],
+        tool_choice: { type: "function", function: { name: "missing_fn" } }
+      }).success
+    ).toBe(false);
+
+    expect(
+      ChatCompletionRequestSchema.safeParse({
+        model: "openai/gpt-oss-20b",
+        messages: [{ role: "tool", content: "result" }]
+      }).success
+    ).toBe(false);
+
+    expect(
+      ChatCompletionRequestSchema.safeParse({
+        model: "openai/gpt-oss-20b",
+        messages: [{ role: "assistant", content: null }]
+      }).success
+    ).toBe(false);
+
+    expect(
+      ChatCompletionRequestSchema.safeParse({
+        model: "openai/gpt-oss-20b",
+        messages: [{ role: "user", content: "hi" }],
+        stream: false,
+        stream_options: { include_usage: true }
+      }).success
+    ).toBe(false);
+  });
+
+  it("normalizes max_completion_tokens and legacy max_tokens cleanly", () => {
+    expect(
+      resolveMaxCompletionTokens({ max_completion_tokens: 512, max_tokens: 128 })
+    ).toBe(512);
+    expect(resolveMaxCompletionTokens({ max_tokens: 256 })).toBe(256);
+    expect(resolveMaxCompletionTokens({})).toBeUndefined();
+  });
+
   it("rejects chat completion requests with empty messages or invalid temperature", () => {
     expect(
       ChatCompletionRequestSchema.safeParse({
-        model: "llama-3.1-8b-instant",
+        model: "openai/gpt-oss-20b",
         messages: []
       }).success
     ).toBe(false);
 
     expect(
       ChatCompletionRequestSchema.safeParse({
-        model: "llama-3.1-8b-instant",
+        model: "openai/gpt-oss-20b",
         messages: [{ role: "user", content: "hi" }],
         temperature: 2.5
       }).success
     ).toBe(false);
   });
 
-  it("validates a chat completion response payload", () => {
-    const result = ChatCompletionResponseSchema.safeParse({
-      id: "chatcmpl-test-001",
-      object: "chat.completion",
-      created: 1_766_748_000,
-      model: "llama-3.1-8b-instant",
-      choices: [
-        {
-          index: 0,
-          message: { role: "assistant", content: "OK" },
-          finish_reason: "stop"
-        }
-      ],
-      usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 }
-    });
+  it("validates chat responses with tool_calls, missing usage, and streaming chunks", () => {
+    expect(
+      ChatCompletionResponseSchema.safeParse({
+        id: "chatcmpl-test-001",
+        object: "chat.completion",
+        created: 1_766_748_000,
+        model: "openai/gpt-oss-20b",
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: "OK" },
+            finish_reason: "stop"
+          }
+        ],
+        usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 }
+      }).success
+    ).toBe(true);
 
-    expect(result.success).toBe(true);
+    expect(
+      ChatCompletionResponseSchema.safeParse({
+        id: "chatcmpl-test-002",
+        object: "chat.completion",
+        created: 1_766_748_000,
+        model: "@cf/zai-org/glm-4.7-flash",
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: "assistant",
+              content: null,
+              tool_calls: [
+                {
+                  id: "call_1",
+                  type: "function",
+                  function: { name: "ping", arguments: "{}" }
+                }
+              ]
+            },
+            finish_reason: "tool_calls"
+          }
+        ]
+      }).success
+    ).toBe(true);
+
+    expect(
+      ChatCompletionChunkSchema.safeParse({
+        id: "chatcmpl-chunk-1",
+        object: "chat.completion.chunk",
+        created: 1_766_748_000,
+        model: "openai/gpt-oss-20b",
+        choices: [],
+        usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 }
+      }).success
+    ).toBe(true);
   });
 
   it("validates embedding requests with string or array inputs and rejects empty inputs", () => {
@@ -81,7 +240,7 @@ describe("@tomato-ai/contracts", () => {
     ).toBe(false);
   });
 
-  it("validates embedding responses and model lists", () => {
+  it("validates embedding responses, model lists, and eval providers payload", () => {
     expect(
       EmbeddingResponseSchema.safeParse({
         object: "list",
@@ -96,7 +255,7 @@ describe("@tomato-ai/contracts", () => {
         object: "list",
         data: [
           {
-            id: "llama-3.1-8b-instant",
+            id: "openai/gpt-oss-20b",
             object: "model",
             created: 1_766_748_000,
             owned_by: "groq"
@@ -104,6 +263,12 @@ describe("@tomato-ai/contracts", () => {
         ]
       }).success
     ).toBe(true);
+
+    expect(
+      EvalProvidersResponseSchema.parse({
+        providers: ["groq", "cloudflare-workers-ai"]
+      }).providers
+    ).toEqual(["groq", "cloudflare-workers-ai"]);
   });
 
   it("builds valid OpenAI-compatible error envelopes, tenant context, and health payloads", () => {
@@ -130,7 +295,7 @@ describe("@tomato-ai/contracts", () => {
         timestamp: "2026-12-26T12:00:00.000Z",
         capabilities: {
           implemented: ["health"],
-          notImplemented: ["groq-http-adapter"]
+          notImplemented: ["team-auth-and-api-keys"]
         }
       }).success
     ).toBe(true);

@@ -16,6 +16,7 @@
     "dev:gateway": "npm --workspace=@tomato-ai/gateway run dev",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "vitest run",
+    "test:live": "vitest run --config vitest.live.config.ts",
     "test:watch": "vitest",
     "test:workspaces": "npm run test --workspaces --if-present",
     "check:gateway-bundle": "npm --workspace=@tomato-ai/gateway run dry-run"
