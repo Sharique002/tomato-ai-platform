@@ -5,76 +5,70 @@
 - **Node.js:** `22` (`>=22.19.0`; pinned in `.node-version`)
 - **npm:** `>=10.0.0`
 - **WSL2 / Ubuntu 24.04** (recommended on Windows 11)
-- **Docker Engine** (for the Phase 00-B local PostgreSQL + pgvector lab)
+- **Docker Engine** (for the Phase 00-B local PostgreSQL 16 + pgvector lab)
 
-## Local Database Preservation (Phase 00-B)
-
-The local PostgreSQL 16 + `pgvector 1.0.0` environment lives separately in:
+## Local Database Preservation (Phase 00-B + 02B)
 
 - Directory: `/home/shari/tomato-ai-lab`
-- Container: `tomato-ai-pgvector` (`pgvector/pgvector:pg16`)
-- Endpoint: `127.0.0.1:55432` (localhost only)
-- Database / User: `tomato_ai` / `tomato`
-- Persistent volume: `tomato_ai_pgdata`
-- Real credential file: `/home/shari/tomato-ai-lab/.env.local` (mode `600`)
+- Container: `tomato-ai-pgvector` (`pgvector/pgvector:pg16`, `127.0.0.1:55432`)
+- Database: `tomato_ai`, volume: `tomato_ai_pgdata`
+- Roles:
+  - `tomato` — migration owner/superuser (migrations & role setup ONLY; never used in Worker runtime)
+  - `tomato_app` — restricted non-owner application role (`NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, `NOBYPASSRLS`)
+- Credentials remain strictly in `/home/shari/tomato-ai-lab/.env.local` (mode `600`, keys: `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `TOMATO_APP_DB_PASSWORD`).
+- Never copy real credentials into this repository or modify unrelated containers (`scaleforge-api`, `scholar_pg`, `autoops-app`).
 
-**Do not** copy `/home/shari/tomato-ai-lab/.env.local` into this repository and **do not** modify unrelated running containers (`scaleforge-api`, `scholar_pg`, `autoops-app`).
-
-## Setup
+## Setup & Migrations
 
 ```bash
 cd /home/shari/tomato-ai-platform
 npm install
+
+# Run migrations using the owner/direct connection ONLY:
+MIGRATION_DATABASE_URL="postgresql://tomato:<OWNER_PW>@127.0.0.1:55432/tomato_ai" npm run db:migrate
+
+# Provision/update the restricted non-owner application role:
+MIGRATION_DATABASE_URL="postgresql://tomato:<OWNER_PW>@127.0.0.1:55432/tomato_ai" \
+TOMATO_APP_DB_PASSWORD="<APP_PW>" \
+npm run db:provision-app-role
 ```
 
-### Local Gateway Secrets (`.dev.vars`)
-
-To test the Worker locally against real providers, copy the template and fill in your free-tier credentials locally (`.dev.vars` is ignored by Git):
+### Local Gateway Secrets (`apps/gateway/.dev.vars`)
 
 ```bash
 cp apps/gateway/.dev.vars.example apps/gateway/.dev.vars
 ```
 
-Required variables:
-- `GROQ_API_KEY` — Groq free-tier API key
-- `CLOUDFLARE_ACCOUNT_ID` — Cloudflare account ID
-- `CLOUDFLARE_API_TOKEN` — Cloudflare API token with Workers AI permission
-- `ENABLE_EVAL_ENDPOINTS` — leave `false` unless explicitly testing `GET /api/eval/providers`
+Populate `DATABASE_URL` (using `tomato_app`), `GROQ_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, and `CLOUDFLARE_API_TOKEN` inside `.dev.vars` (ignored by Git). Keep `ENABLE_EVAL_ENDPOINTS=false` unless testing evaluator hooks.
 
 ## Common Commands
 
 | Command | Purpose |
 |---|---|
-| `npm run typecheck` | Runs `tsc --noEmit` across all workspaces |
-| `npm run test` | Runs Vitest unit, SSE, and contract tests (mocked `fetch`; zero quota spent) |
-| `npm run test:live` | Opt-in live smoke tests (`RUN_LIVE_PROVIDER_TESTS=true` required) |
-| `npm run test:watch` | Runs Vitest in watch mode |
-| `npm run dev:gateway` | Starts `wrangler dev --local` for `apps/gateway` |
-| `npm run check:gateway-bundle` | Runs `wrangler deploy --dry-run` into `.wrangler/dry-run` (no deployment) |
+| `npm run typecheck` | Typechecks all 4 workspaces (`contracts`, `db`, `providers`, `gateway`) |
+| `npm run test` | Unit & contract tests (mocked `fetch` & mock/in-memory repo; zero quota spent) |
+| `npm run test:pg` | Real PostgreSQL 16 RLS & multi-tenant tests (requires `TEST_APP_DATABASE_URL`) |
+| `npm run test:live` | Opt-in live authenticated gateway tests (requires `RUN_LIVE_PROVIDER_TESTS=true`, DB, and provider keys) |
+| `npm run db:migrate` | Runs idempotent SQL migrations directly against PostgreSQL |
+| `npm run db:provision-app-role` | Creates/updates restricted `tomato_app` role and minimal grants |
+| `npm run dev:gateway` | Starts `wrangler dev --local` |
+| `npm run check:gateway-bundle` | Runs `wrangler deploy --dry-run` (verifies `nodejs_compat` + `pg` Worker bundle) |
 
-## Opt-In Live Provider Smoke Tests
+## Running Real PostgreSQL RLS Tests Locally
 
-CI and `npm run test` **never** call live providers. To run a minimal manual smoke test locally against your own credentials:
+```bash
+TEST_ADMIN_DATABASE_URL="postgresql://tomato:<OWNER_PW>@127.0.0.1:55432/tomato_ai" \
+TEST_APP_DATABASE_URL="postgresql://tomato_app:<APP_PW>@127.0.0.1:55432/tomato_ai" \
+npm run test:pg
+```
+
+## Running Opt-In Live Gateway Provider Tests Locally
 
 ```bash
 RUN_LIVE_PROVIDER_TESTS=true \
+DATABASE_URL="postgresql://tomato_app:<APP_PW>@127.0.0.1:55432/tomato_ai" \
 GROQ_API_KEY=... \
 CLOUDFLARE_ACCOUNT_ID=... \
 CLOUDFLARE_API_TOKEN=... \
 npm run test:live
 ```
-
-Running without `RUN_LIVE_PROVIDER_TESTS=true` skips all live tests safely.
-
-## Production Secrets Deployment (Later Phase)
-
-When deploying to Cloudflare Workers, configure secrets via `wrangler secret put` — never place real keys in `wrangler.toml`:
-
-- `wrangler secret put GROQ_API_KEY`
-- `wrangler secret put CLOUDFLARE_ACCOUNT_ID`
-- `wrangler secret put CLOUDFLARE_API_TOKEN`
-
-## Security Checklist Before Committing
-
-- Confirm `git status` contains no `.env`, `.env.local`, `.dev.vars`, keys, or `.wrangler/` output.
-- Never paste database passwords, Groq keys, Cloudflare tokens, or `Authorization` headers into code, tests, docs, logs, or commits.

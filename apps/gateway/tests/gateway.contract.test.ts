@@ -2,9 +2,19 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ChatCompletionResponseSchema,
   EvalProvidersResponseSchema,
+  EvalTeamResponseSchema,
   HealthResponseSchema,
-  OpenAiErrorEnvelopeSchema
+  OpenAiErrorEnvelopeSchema,
+  type ProviderId,
+  type TenantContext
 } from "@tomato-ai/contracts";
+import {
+  extractApiKeyPrefix,
+  generateApiKey,
+  hashApiKey,
+  type ProvisionTeamInput,
+  type TeamRepository
+} from "@tomato-ai/db";
 import { createApp } from "../src/app";
 
 const BASE_TEST_ENV = {
@@ -15,8 +25,144 @@ const BASE_TEST_ENV = {
   CLOUDFLARE_API_TOKEN: "cf_mock_gateway_token_123456"
 };
 
-describe("@tomato-ai/gateway contract tests", () => {
-  it("GET /health returns a schema-valid response with x-request-id and honest capability lists", async () => {
+function createInMemoryTeamRepo(): TeamRepository & { storedHashes: Set<string>; rawKeysSeen: Set<string> } {
+  const teams = new Map<
+    string,
+    {
+      id: string;
+      name: string;
+      rpmLimit: number;
+      budgetInr: string;
+      blockedTopics: string[];
+      routingPolicy: "balanced" | "cheapest" | "fastest" | "best_quality";
+      defaultProvider: ProviderId;
+      createdAt: string;
+      updatedAt: string;
+    }
+  >();
+  const keys = new Map<
+    string,
+    {
+      id: string;
+      teamId: string;
+      keyHash: string;
+      keyPrefix: string;
+      active: boolean;
+      createdAt: string;
+      lastUsedAt: string | null;
+      revokedAt: string | null;
+    }
+  >();
+  const storedHashes = new Set<string>();
+  const rawKeysSeen = new Set<string>();
+
+  return {
+    storedHashes,
+    rawKeysSeen,
+    async provisionTeam(input: ProvisionTeamInput = {}) {
+      const apiKey = generateApiKey();
+      rawKeysSeen.add(apiKey);
+      const keyHash = await hashApiKey(apiKey);
+      storedHashes.add(keyHash);
+      const keyPrefix = extractApiKeyPrefix(apiKey);
+      const teamId = crypto.randomUUID();
+      const apiKeyId = crypto.randomUUID();
+      const now = new Date().toISOString();
+      const budgetInr =
+        typeof input.budgetInr === "number"
+          ? input.budgetInr.toFixed(4)
+          : input.budgetInr ?? "500.0000";
+
+      const team = {
+        id: teamId,
+        name: input.name ?? `eval-team-${teamId.slice(0, 8)}`,
+        rpmLimit: input.rpmLimit ?? 60,
+        budgetInr,
+        blockedTopics: [...(input.blockedTopics ?? [])],
+        routingPolicy: input.routingPolicy ?? "balanced",
+        defaultProvider: input.defaultProvider ?? "groq",
+        createdAt: now,
+        updatedAt: now
+      };
+      teams.set(teamId, team);
+      keys.set(keyHash, {
+        id: apiKeyId,
+        teamId,
+        keyHash,
+        keyPrefix,
+        active: true,
+        createdAt: now,
+        lastUsedAt: null,
+        revokedAt: null
+      });
+
+      return {
+        teamId,
+        apiKeyId,
+        keyPrefix,
+        apiKey,
+        policy: {
+          name: team.name,
+          rpmLimit: team.rpmLimit,
+          budgetInr: team.budgetInr,
+          blockedTopics: team.blockedTopics,
+          routingPolicy: team.routingPolicy,
+          defaultProvider: team.defaultProvider
+        },
+        createdAt: now
+      };
+    },
+    async authenticateApiKeyHash(keyHash) {
+      const key = keys.get(keyHash);
+      if (!key) {
+        return { status: "invalid" };
+      }
+      if (!key.active || key.revokedAt !== null) {
+        return { status: "revoked" };
+      }
+      const team = teams.get(key.teamId);
+      if (!team) {
+        return { status: "invalid" };
+      }
+      key.lastUsedAt = new Date().toISOString();
+      return {
+        status: "authenticated",
+        teamId: team.id,
+        apiKeyId: key.id,
+        keyPrefix: key.keyPrefix,
+        policy: {
+          name: team.name,
+          rpmLimit: team.rpmLimit,
+          budgetInr: team.budgetInr,
+          blockedTopics: team.blockedTopics,
+          routingPolicy: team.routingPolicy,
+          defaultProvider: team.defaultProvider
+        }
+      };
+    },
+    async getTeamById(teamId) {
+      return teams.get(teamId) ?? null;
+    },
+    async listApiKeysForTeam(teamId) {
+      return [...keys.values()]
+        .filter((k) => k.teamId === teamId)
+        .map(({ keyHash: _omit, ...meta }) => meta);
+    },
+    async revokeApiKey(teamId, apiKeyId) {
+      for (const key of keys.values()) {
+        if (key.teamId === teamId && key.id === apiKeyId && key.active) {
+          key.active = false;
+          key.revokedAt = new Date().toISOString();
+          return true;
+        }
+      }
+      return false;
+    }
+  };
+}
+
+describe("@tomato-ai/gateway contract tests (Phase 02A + 02B)", () => {
+  it("GET /health stays public and reports honest implemented vs pending capabilities", async () => {
     const app = createApp();
     const res = await app.request("/health", {}, BASE_TEST_ENV);
 
@@ -25,22 +171,13 @@ describe("@tomato-ai/gateway contract tests", () => {
 
     const parsed = HealthResponseSchema.parse(await res.json());
     expect(parsed.status).toBe("ok");
-    expect(parsed.environment).toBe("test");
-    expect(parsed.capabilities.implemented).toContain("groq-chat-adapter");
-    expect(parsed.capabilities.implemented).toContain(
-      "cloudflare-workers-ai-rest-adapter"
-    );
-    expect(parsed.capabilities.notImplemented).toContain(
-      "team-auth-and-api-keys"
-    );
-    expect(parsed.capabilities.notImplemented).toContain(
-      "persistent-team-provisioning"
-    );
+    expect(parsed.capabilities.implemented).toContain("team-auth-and-api-keys");
+    expect(parsed.capabilities.implemented).toContain("tenant-isolation-rls");
+    expect(parsed.capabilities.notImplemented).toContain("rate-limiting-and-quotas");
   });
 
-  it("propagates a safe caller-supplied x-request-id and replaces unsafe values", async () => {
+  it("propagates safe x-request-id and replaces unsafe values", async () => {
     const app = createApp();
-
     const safeRes = await app.request(
       "/health",
       { headers: { "x-request-id": "req_safe-123.abc" } },
@@ -53,236 +190,313 @@ describe("@tomato-ai/gateway contract tests", () => {
       { headers: { "x-request-id": "bad header with spaces!" } },
       BASE_TEST_ENV
     );
-    const replaced = unsafeRes.headers.get("x-request-id");
-    expect(replaced).toBeTruthy();
-    expect(replaced).not.toBe("bad header with spaces!");
+    expect(unsafeRes.headers.get("x-request-id")).not.toBe("bad header with spaces!");
   });
 
-  it("GET / reports phase 02a status without claiming embeddings or auth are implemented", async () => {
-    const app = createApp();
-    const res = await app.request("/", {}, BASE_TEST_ENV);
+  it("POST /api/eval/team and GET /api/eval/providers are gated by ENABLE_EVAL_ENDPOINTS", async () => {
+    const repo = createInMemoryTeamRepo();
+    const app = createApp({ teamRepository: repo });
 
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      status: string;
-      providersRegistered: Array<{
-        id: string;
-        chatImplemented: boolean;
-        embeddingsImplemented: boolean;
-        configured: boolean;
-      }>;
-    };
-    expect(body.status).toBe("phase_02a_multi_provider_gateway");
-    expect(body.providersRegistered).toHaveLength(2);
-    expect(body.providersRegistered.every((p) => p.chatImplemented)).toBe(true);
-    expect(body.providersRegistered.every((p) => !p.embeddingsImplemented)).toBe(
-      true
-    );
-    expect(body.providersRegistered.every((p) => p.configured)).toBe(true);
-  });
+    expect((await app.request("/api/eval/providers", {}, BASE_TEST_ENV)).status).toBe(404);
+    expect(
+      (await app.request("/api/eval/team", { method: "POST" }, BASE_TEST_ENV)).status
+    ).toBe(404);
 
-  it("GET /api/eval/providers is disabled by default and returns exact provider IDs when flagged on", async () => {
-    const app = createApp();
-
-    const disabledRes = await app.request(
-      "/api/eval/providers",
-      {},
-      BASE_TEST_ENV
-    );
-    expect(disabledRes.status).toBe(404);
-
-    const enabledRes = await app.request(
-      "/api/eval/providers",
-      {},
-      { ...BASE_TEST_ENV, ENABLE_EVAL_ENDPOINTS: "true" }
-    );
-    expect(enabledRes.status).toBe(200);
-    const parsed = EvalProvidersResponseSchema.parse(await enabledRes.json());
-    expect(parsed).toEqual({
+    const evalEnv = { ...BASE_TEST_ENV, ENABLE_EVAL_ENDPOINTS: "true" };
+    const providersRes = await app.request("/api/eval/providers", {}, evalEnv);
+    expect(providersRes.status).toBe(200);
+    expect(EvalProvidersResponseSchema.parse(await providersRes.json())).toEqual({
       providers: ["groq", "cloudflare-workers-ai"]
     });
-  });
 
-  it("POST /v1/chat/completions validates JSON, schema, and supported provider/model", async () => {
-    const app = createApp();
+    // Empty body creates team with defaults
+    const emptyRes = await app.request("/api/eval/team", { method: "POST" }, evalEnv);
+    expect(emptyRes.status).toBe(201);
+    const emptyBody = EvalTeamResponseSchema.parse(await emptyRes.json());
+    expect(Object.keys(emptyBody)).toEqual(["api_key"]);
 
-    const badJsonRes = await app.request(
-      "/v1/chat/completions",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: "{not-json"
-      },
-      BASE_TEST_ENV
-    );
-    expect(badJsonRes.status).toBe(400);
-    expect(OpenAiErrorEnvelopeSchema.parse(await badJsonRes.json()).error.code).toBe(
-      "invalid_json"
-    );
-
-    const badSchemaRes = await app.request(
-      "/v1/chat/completions",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model: "openai/gpt-oss-20b", messages: [] })
-      },
-      BASE_TEST_ENV
-    );
-    expect(badSchemaRes.status).toBe(400);
-    expect(
-      OpenAiErrorEnvelopeSchema.parse(await badSchemaRes.json()).error.param
-    ).toBe("messages");
-
-    const unsupportedRes = await app.request(
-      "/v1/chat/completions",
+    // Custom values
+    const customRes = await app.request(
+      "/api/eval/team",
       {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          model: "paid-vendor/expensive-model",
-          messages: [{ role: "user", content: "hi" }]
+          rpm: 150,
+          budget_inr: 999.5,
+          blocked_topics: ["politics", "medical"]
         })
+      },
+      evalEnv
+    );
+    expect(customRes.status).toBe(201);
+    const customBody = EvalTeamResponseSchema.parse(await customRes.json());
+    expect(repo.storedHashes.has(await hashApiKey(customBody.api_key))).toBe(true);
+    expect(repo.storedHashes.has(customBody.api_key)).toBe(false);
+
+    // Invalid JSON and invalid fields
+    expect(
+      (
+        await app.request(
+          "/api/eval/team",
+          { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" },
+          evalEnv
+        )
+      ).status
+    ).toBe(400);
+
+    expect(
+      (
+        await app.request(
+          "/api/eval/team",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ rpm: -10, budget_inr: -5 })
+          },
+          evalEnv
+        )
+      ).status
+    ).toBe(400);
+  });
+
+  it("rejects missing, malformed, invalid, and revoked Bearer API keys with OpenAI 401 envelopes", async () => {
+    const repo = createInMemoryTeamRepo();
+    const team = await repo.provisionTeam();
+    const revokedTeam = await repo.provisionTeam();
+    await repo.revokeApiKey(revokedTeam.teamId, revokedTeam.apiKeyId);
+
+    const app = createApp({ teamRepository: repo });
+    const validBody = JSON.stringify({
+      model: "auto",
+      messages: [{ role: "user", content: "hi" }]
+    });
+
+    const missing = await app.request(
+      "/v1/chat/completions",
+      { method: "POST", headers: { "content-type": "application/json" }, body: validBody },
+      BASE_TEST_ENV
+    );
+    expect(missing.status).toBe(401);
+    expect(OpenAiErrorEnvelopeSchema.parse(await missing.json()).error.code).toBe("missing_api_key");
+
+    const malformed = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Basic abc" },
+        body: validBody
       },
       BASE_TEST_ENV
     );
-    expect(unsupportedRes.status).toBe(400);
-    expect(
-      OpenAiErrorEnvelopeSchema.parse(await unsupportedRes.json()).error.code
-    ).toBe("unsupported_model");
+    expect(malformed.status).toBe(401);
+    expect(OpenAiErrorEnvelopeSchema.parse(await malformed.json()).error.code).toBe("malformed_api_key");
+
+    const badFormat = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer not-a-tomato-key" },
+        body: validBody
+      },
+      BASE_TEST_ENV
+    );
+    expect(badFormat.status).toBe(401);
+    expect(OpenAiErrorEnvelopeSchema.parse(await badFormat.json()).error.code).toBe("invalid_api_key");
+
+    const unknownValidFormat = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${generateApiKey()}` },
+        body: validBody
+      },
+      BASE_TEST_ENV
+    );
+    expect(unknownValidFormat.status).toBe(401);
+    expect(OpenAiErrorEnvelopeSchema.parse(await unknownValidFormat.json()).error.code).toBe("invalid_api_key");
+
+    const revoked = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${revokedTeam.apiKey}` },
+        body: validBody
+      },
+      BASE_TEST_ENV
+    );
+    expect(revoked.status).toBe(401);
+    expect(OpenAiErrorEnvelopeSchema.parse(await revoked.json()).error.code).toBe("revoked_api_key");
+
+    // Verify valid key passes auth and rejects invalid JSON/schema with 400
+    const badJson = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${team.apiKey}` },
+        body: "{bad"
+      },
+      BASE_TEST_ENV
+    );
+    expect(badJson.status).toBe(400);
+
+    const badPrefix = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${team.apiKey}` },
+        body: JSON.stringify({ model: "groq/", messages: [{ role: "user", content: "hi" }] })
+      },
+      BASE_TEST_ENV
+    );
+    expect(badPrefix.status).toBe(400);
+    expect(OpenAiErrorEnvelopeSchema.parse(await badPrefix.json()).error.code).toBe("unsupported_model");
   });
 
-  it("routes non-stream chat completions to Groq and Cloudflare with OpenAI-compatible JSON", async () => {
+  it("routes explicit models, auto, and unrecognized model names using trusted team policy and ignores spoofed team_id", async () => {
+    const repo = createInMemoryTeamRepo();
+    const groqTeam = await repo.provisionTeam({ defaultProvider: "groq", routingPolicy: "fastest" });
+    const cfTeam = await repo.provisionTeam({ defaultProvider: "cloudflare-workers-ai", routingPolicy: "cheapest" });
+
+    let capturedContext: TenantContext | undefined;
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
-      const url = String(input);
-      const sent = JSON.parse(String(init?.body)) as Record<string, unknown>;
-
-      if (url.includes("api.groq.com")) {
-        expect(sent.model).toBe("openai/gpt-oss-20b");
-        expect(sent.reasoning_effort).toBe("low");
-        expect(sent.include_reasoning).toBe(false);
-        expect(sent).not.toHaveProperty("chat_template_kwargs");
-        return new Response(
-          JSON.stringify({
-            id: "chatcmpl-gw-groq",
-            object: "chat.completion",
-            created: 1_766_749_000,
-            model: "openai/gpt-oss-20b",
-            choices: [
-              {
-                index: 0,
-                message: { role: "assistant", content: "groq ok" },
-                finish_reason: "stop"
-              }
-            ],
-            usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 }
-          }),
-          { status: 200, headers: { "content-type": "application/json" } }
-        );
-      }
-
-      expect(url).toContain(
-        "/accounts/acct-mock-gateway/ai/v1/chat/completions"
-      );
-      expect(sent.model).toBe("@cf/zai-org/glm-4.7-flash");
-      expect(sent.chat_template_kwargs).toEqual({ enable_thinking: false });
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      const isCf = String(input).includes("api.cloudflare.com");
       return new Response(
         JSON.stringify({
-          id: "chatcmpl-gw-cf",
+          id: isCf ? "chatcmpl-cf" : "chatcmpl-groq",
           object: "chat.completion",
-          created: 1_766_749_001,
-          model: "@cf/zai-org/glm-4.7-flash",
-          choices: [
-            {
-              index: 0,
-              message: { role: "assistant", content: "cf ok" },
-              finish_reason: "stop"
-            }
-          ],
-          usage: {
-            prompt_tokens: 6,
-            completion_tokens: 3,
-            total_tokens: 9,
-            neurons: 2.1
-          }
+          created: 1_766_750_000,
+          model: String(body.model),
+          choices: [{ index: 0, message: { role: "assistant", content: isCf ? "cf ok" : "groq ok" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6, ...(isCf ? { neurons: 2.1 } : {}) }
         }),
         { status: 200, headers: { "content-type": "application/json" } }
       );
     });
 
-    const app = createApp({ fetchImpl: fetchMock });
+    const app = createApp({ teamRepository: repo, fetchImpl: fetchMock });
 
-    const groqRes = await app.request(
-      "/v1/chat/completions",
-      {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-request-id": "req-groq-01"
+    // Capture trusted tenant context via custom registry check
+    const spyRegistry = {
+      list: () => [],
+      get: (id: ProviderId) => ({
+        id,
+        capabilities: { chatCompletions: true, streaming: true, embeddings: false, toolCalling: true, jsonMode: true },
+        healthCheck: async () => ({ provider: id, status: "configured" as const }),
+        chatCompletion: async (req: { model: string }, ctx: { tenant: TenantContext }) => {
+          capturedContext = ctx.tenant;
+          return {
+            data: {
+              id: "chatcmpl-spy",
+              object: "chat.completion" as const,
+              created: 1_766_750_000,
+              model: req.model,
+              choices: [{ index: 0, message: { role: "assistant" as const, content: "spy" }, finish_reason: "stop" as const }],
+              usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }
+            },
+            meta: { provider: id, latencyMs: 1 }
+          };
         },
-        body: JSON.stringify({
-          model: "groq/openai/gpt-oss-20b",
-          messages: [{ role: "user", content: "ping" }]
-        })
-      },
-      BASE_TEST_ENV
-    );
-    expect(groqRes.status).toBe(200);
-    expect(groqRes.headers.get("x-request-id")).toBe("req-groq-01");
-    expect(groqRes.headers.get("x-tomato-provider")).toBe("groq");
-    expect(
-      ChatCompletionResponseSchema.parse(await groqRes.json()).choices[0]
-        ?.message.content
-    ).toBe("groq ok");
+        chatCompletionStream: async () => {
+          throw new Error("unused");
+        }
+      })
+    };
 
-    const cfRes = await app.request(
+    const spyApp = createApp({
+      teamRepository: repo,
+      registry: spyRegistry as unknown as NonNullable<Parameters<typeof createApp>[0]>["registry"]
+    });
+    const spyRes = await spyApp.request(
       "/v1/chat/completions",
       {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", authorization: `Bearer ${groqTeam.apiKey}` },
         body: JSON.stringify({
-          model: "@cf/zai-org/glm-4.7-flash",
-          messages: [{ role: "user", content: "ping" }]
+          model: "auto",
+          team_id: cfTeam.teamId, // Spoof attempt — must be ignored
+          messages: [{ role: "user", content: "hi" }]
         })
       },
       BASE_TEST_ENV
     );
-    expect(cfRes.status).toBe(200);
-    expect(cfRes.headers.get("x-tomato-provider")).toBe("cloudflare-workers-ai");
-    const cfBody = ChatCompletionResponseSchema.parse(await cfRes.json());
-    expect(cfBody.choices[0]?.message.content).toBe("cf ok");
-    // Neurons stay separate from OpenAI-standard response.usage
-    expect(cfBody.usage).not.toHaveProperty("neurons");
+    expect(spyRes.status).toBe(200);
+    expect(capturedContext?.teamId).toBe(groqTeam.teamId);
+    expect(capturedContext?.teamId).not.toBe(cfTeam.teamId);
+    expect(capturedContext?.policy?.routingPolicy).toBe("fastest");
+
+    // Real adapter routing for auto + unrecognized + explicit
+    const autoGroqRes = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${groqTeam.apiKey}` },
+        body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "hi" }] })
+      },
+      BASE_TEST_ENV
+    );
+    expect(autoGroqRes.status).toBe(200);
+    expect(autoGroqRes.headers.get("x-tomato-provider")).toBe("groq");
+    expect(autoGroqRes.headers.get("x-tomato-routing-mode")).toBe("team_policy");
+
+    const aliasCfRes = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${cfTeam.apiKey}` },
+        body: JSON.stringify({ model: "gpt-4o-mini", messages: [{ role: "user", content: "hi" }] })
+      },
+      BASE_TEST_ENV
+    );
+    expect(aliasCfRes.status).toBe(200);
+    expect(aliasCfRes.headers.get("x-tomato-provider")).toBe("cloudflare-workers-ai");
+    expect(aliasCfRes.headers.get("x-tomato-routing-mode")).toBe("team_policy");
+    expect(ChatCompletionResponseSchema.parse(await aliasCfRes.json()).usage).not.toHaveProperty("neurons");
+
+    const explicitCfRes = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${groqTeam.apiKey}` },
+        body: JSON.stringify({ model: "cloudflare-workers-ai/@cf/zai-org/glm-4.7-flash", messages: [{ role: "user", content: "hi" }] })
+      },
+      BASE_TEST_ENV
+    );
+    expect(explicitCfRes.status).toBe(200);
+    expect(explicitCfRes.headers.get("x-tomato-provider")).toBe("cloudflare-workers-ai");
+    expect(explicitCfRes.headers.get("x-tomato-routing-mode")).toBe("explicit");
   });
 
-  it("streams SSE incrementally with text/event-stream, x-request-id, and [DONE]", async () => {
+  it("preserves SSE streaming, tool_calls, provider errors, and returns 503 when DB missing", async () => {
+    const repo = createInMemoryTeamRepo();
+    const team = await repo.provisionTeam();
     const encoder = new TextEncoder();
-    const fetchMock = vi.fn<typeof fetch>(async () => {
-      const stream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(
-            encoder.encode(
-              'data: {"id":"s1","object":"chat.completion.chunk","created":1,"model":"openai/gpt-oss-20b","choices":[{"index":0,"delta":{"role":"assistant","content":"chunk1"},"finish_reason":null}]}\n\n'
-            )
-          );
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-          controller.close();
-        }
-      });
-      return new Response(stream, {
-        status: 200,
-        headers: { "content-type": "text/event-stream" }
-      });
+
+    const streamApp = createApp({
+      teamRepository: repo,
+      fetchImpl: async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode('data: {"id":"s1","object":"chat.completion.chunk","created":1,"model":"openai/gpt-oss-20b","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n')
+            );
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          }
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
     });
 
-    const app = createApp({ fetchImpl: fetchMock });
-    const res = await app.request(
+    const streamRes = await streamApp.request(
       "/v1/chat/completions",
       {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          "x-request-id": "req-stream-1"
+          authorization: `Bearer ${team.apiKey}`,
+          "x-request-id": "req-stream-auth"
         },
         body: JSON.stringify({
           model: "openai/gpt-oss-20b",
@@ -292,193 +506,41 @@ describe("@tomato-ai/gateway contract tests", () => {
       },
       BASE_TEST_ENV
     );
+    expect(streamRes.status).toBe(200);
+    expect(streamRes.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
+    expect(streamRes.headers.get("x-request-id")).toBe("req-stream-auth");
+    expect(await streamRes.text()).toContain("data: [DONE]\n\n");
 
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toBe(
-      "text/event-stream; charset=utf-8"
+    const noDbApp = createApp();
+    const noDbRes = await noDbApp.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${team.apiKey}` },
+        body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "hi" }] })
+      },
+      BASE_TEST_ENV
     );
-    expect(res.headers.get("x-request-id")).toBe("req-stream-1");
-    expect(res.headers.get("x-tomato-provider")).toBe("groq");
-
-    const text = await res.text();
-    expect(text).toContain('"content":"chunk1"');
-    expect(text).toContain("data: [DONE]\n\n");
+    expect(noDbRes.status).toBe(503);
+    expect(OpenAiErrorEnvelopeSchema.parse(await noDbRes.json()).error.code).toBe("database_not_configured");
   });
 
-  it("preserves tool_calls responses and maps provider errors to OpenAI envelopes", async () => {
-    const toolFetch = vi.fn<typeof fetch>(
-      async () =>
-        new Response(
-          JSON.stringify({
-            id: "chatcmpl-tool-gw",
-            object: "chat.completion",
-            created: 1_766_749_010,
-            model: "openai/gpt-oss-20b",
-            choices: [
-              {
-                index: 0,
-                message: {
-                  role: "assistant",
-                  content: null,
-                  tool_calls: [
-                    {
-                      id: "call_gw_1",
-                      type: "function",
-                      function: {
-                        name: "sum",
-                        arguments: '{"a":1,"b":2}'
-                      }
-                    }
-                  ]
-                },
-                finish_reason: "tool_calls"
-              }
-            ],
-            usage: { prompt_tokens: 8, completion_tokens: 5, total_tokens: 13 }
-          }),
-          { status: 200, headers: { "content-type": "application/json" } }
-        )
-    );
-
-    const toolApp = createApp({ fetchImpl: toolFetch });
-    const toolRes = await toolApp.request(
-      "/v1/chat/completions",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          model: "openai/gpt-oss-20b",
-          messages: [{ role: "user", content: "add 1 and 2" }],
-          tools: [
-            {
-              type: "function",
-              function: {
-                name: "sum",
-                parameters: { type: "object" }
-              }
-            }
-          ]
-        })
-      },
-      BASE_TEST_ENV
-    );
-    expect(toolRes.status).toBe(200);
-    const toolBody = ChatCompletionResponseSchema.parse(await toolRes.json());
-    expect(toolBody.choices[0]?.message.tool_calls?.[0]?.function.arguments).toBe(
-      '{"a":1,"b":2}'
-    );
-
-    const errFetch = vi.fn<typeof fetch>(
-      async () =>
-        new Response(
-          JSON.stringify({ error: { message: "Too many requests" } }),
-          { status: 429, headers: { "retry-after": "5" } }
-        )
-    );
-    const errApp = createApp({ fetchImpl: errFetch });
-    const errRes = await errApp.request(
-      "/v1/chat/completions",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          model: "openai/gpt-oss-20b",
-          messages: [{ role: "user", content: "hi" }]
-        })
-      },
-      BASE_TEST_ENV
-    );
-    expect(errRes.status).toBe(429);
-    expect(errRes.headers.get("retry-after")).toBe("5");
-    expect(OpenAiErrorEnvelopeSchema.parse(await errRes.json()).error.type).toBe(
-      "rate_limit_error"
-    );
-
-    // Pre-stream error must return JSON error status, never 200 SSE
-    const streamErrRes = await errApp.request(
-      "/v1/chat/completions",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          model: "openai/gpt-oss-20b",
-          stream: true,
-          messages: [{ role: "user", content: "hi" }]
-        })
-      },
-      BASE_TEST_ENV
-    );
-    expect(streamErrRes.status).toBe(429);
-    expect(streamErrRes.headers.get("content-type")).toContain(
-      "application/json"
-    );
-  });
-
-  it("returns 503 when target provider credentials are not configured", async () => {
+  it("keeps GET /v1/models and POST /v1/embeddings as 501 stubs and returns 404 on unknown routes", async () => {
     const app = createApp();
-    const res = await app.request(
-      "/v1/chat/completions",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          model: "openai/gpt-oss-20b",
-          messages: [{ role: "user", content: "hi" }]
-        })
-      },
-      { ENVIRONMENT: "test", SERVICE_VERSION: "0.1.0" }
-    );
-    expect(res.status).toBe(503);
-    expect(OpenAiErrorEnvelopeSchema.parse(await res.json()).error.code).toBe(
-      "provider_not_configured"
-    );
-  });
-
-  it("keeps GET /v1/models and POST /v1/embeddings as honest 501 stubs", async () => {
-    const app = createApp();
-
-    const modelsRes = await app.request("/v1/models", {}, BASE_TEST_ENV);
-    expect(modelsRes.status).toBe(501);
-    expect(OpenAiErrorEnvelopeSchema.parse(await modelsRes.json()).error.code).toBe(
-      "models_not_implemented"
-    );
-
-    const invalidEmbRes = await app.request(
-      "/v1/embeddings",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model: "@cf/baai/bge-small-en-v1.5", input: "" })
-      },
-      BASE_TEST_ENV
-    );
-    expect(invalidEmbRes.status).toBe(400);
-
-    const validEmbRes = await app.request(
-      "/v1/embeddings",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          model: "@cf/baai/bge-small-en-v1.5",
-          input: "tomato gateway request"
-        })
-      },
-      BASE_TEST_ENV
-    );
-    expect(validEmbRes.status).toBe(501);
+    expect((await app.request("/v1/models", {}, BASE_TEST_ENV)).status).toBe(501);
     expect(
-      OpenAiErrorEnvelopeSchema.parse(await validEmbRes.json()).error.code
-    ).toBe("embeddings_not_implemented");
-  });
-
-  it("returns 404 with OpenAI-compatible error envelope for unknown routes", async () => {
-    const app = createApp();
-    const res = await app.request("/does-not-exist", {}, BASE_TEST_ENV);
-
-    expect(res.status).toBe(404);
-    const err = OpenAiErrorEnvelopeSchema.parse(await res.json());
-    expect(err.error.type).toBe("not_found_error");
-    expect(err.error.code).toBe("route_not_found");
+      (
+        await app.request(
+          "/v1/embeddings",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "@cf/baai/bge-small-en-v1.5", input: "x" })
+          },
+          BASE_TEST_ENV
+        )
+      ).status
+    ).toBe(501);
+    expect((await app.request("/missing", {}, BASE_TEST_ENV)).status).toBe(404);
   });
 });

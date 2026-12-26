@@ -2,7 +2,7 @@
   "name": "@tomato-ai/gateway",
   "version": "0.1.0",
   "private": true,
-  "description": "Tomato AI Hono Cloudflare Worker gateway skeleton",
+  "description": "Tomato AI Hono Cloudflare Worker gateway",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev --local",
@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@tomato-ai/contracts": "*",
+    "@tomato-ai/db": "*",
     "@tomato-ai/providers": "*",
     "hono": "^5.0.6"
   },

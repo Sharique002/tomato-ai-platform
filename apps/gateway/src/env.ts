@@ -1,10 +1,16 @@
 import type { GatewayEnvironment } from "@tomato-ai/contracts";
 import type { WorkersAiBinding } from "@tomato-ai/providers";
 
+export interface HyperdriveLikeBinding {
+  connectionString: string;
+}
+
 export interface GatewayBindings {
   ENVIRONMENT?: string;
   SERVICE_VERSION?: string;
   ENABLE_EVAL_ENDPOINTS?: string;
+  HYPERDRIVE?: HyperdriveLikeBinding;
+  DATABASE_URL?: string;
   GROQ_API_KEY?: string;
   GROQ_BASE_URL?: string;
   GROQ_MODEL?: string;
@@ -52,4 +58,10 @@ export function resolveTimeoutMs(raw: string | undefined): number {
     return parsed;
   }
   return 30_000;
+}
+
+export function resolveDatabaseConnectionString(
+  env: GatewayBindings
+): string | null {
+  return env.HYPERDRIVE?.connectionString || env.DATABASE_URL || null;
 }

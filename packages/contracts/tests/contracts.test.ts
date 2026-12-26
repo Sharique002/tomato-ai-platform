@@ -6,9 +6,13 @@ import {
   EmbeddingRequestSchema,
   EmbeddingResponseSchema,
   EvalProvidersResponseSchema,
+  EvalTeamRequestSchema,
+  EvalTeamResponseSchema,
   HealthResponseSchema,
   ModelListResponseSchema,
   OpenAiErrorEnvelopeSchema,
+  RoutingPolicySchema,
+  TeamPolicySchema,
   TenantContextSchema,
   createOpenAiError,
   resolveMaxCompletionTokens
@@ -240,7 +244,7 @@ describe("@tomato-ai/contracts", () => {
     ).toBe(false);
   });
 
-  it("validates embedding responses, model lists, and eval providers payload", () => {
+  it("validates embedding responses, model lists, eval providers, and eval team payloads", () => {
     expect(
       EmbeddingResponseSchema.safeParse({
         object: "list",
@@ -269,9 +273,38 @@ describe("@tomato-ai/contracts", () => {
         providers: ["groq", "cloudflare-workers-ai"]
       }).providers
     ).toEqual(["groq", "cloudflare-workers-ai"]);
+
+    expect(EvalTeamRequestSchema.safeParse({}).success).toBe(true);
+    expect(
+      EvalTeamRequestSchema.safeParse({
+        rpm: 60,
+        budget_inr: 500.25,
+        blocked_topics: ["politics", "medical"]
+      }).success
+    ).toBe(true);
+    expect(EvalTeamRequestSchema.safeParse({ rpm: 0 }).success).toBe(false);
+    expect(EvalTeamRequestSchema.safeParse({ budget_inr: -1 }).success).toBe(false);
+    expect(EvalTeamRequestSchema.safeParse({ budget_inr: 1.12345 }).success).toBe(false);
+    expect(
+      EvalTeamResponseSchema.safeParse({
+        api_key: `tmt_${"a".repeat(43)}`
+      }).success
+    ).toBe(true);
   });
 
-  it("builds valid OpenAI-compatible error envelopes, tenant context, and health payloads", () => {
+  it("validates routing policy, team policy, error envelopes, tenant context, and health payloads", () => {
+    expect(RoutingPolicySchema.safeParse("cheapest").success).toBe(true);
+    expect(
+      TeamPolicySchema.safeParse({
+        name: "team-a",
+        rpmLimit: 60,
+        budgetInr: "500.0000",
+        blockedTopics: ["medical"],
+        routingPolicy: "balanced",
+        defaultProvider: "groq"
+      }).success
+    ).toBe(true);
+
     const err = createOpenAiError(
       "Not implemented",
       "not_implemented_error",
@@ -295,7 +328,7 @@ describe("@tomato-ai/contracts", () => {
         timestamp: "2026-12-26T12:00:00.000Z",
         capabilities: {
           implemented: ["health"],
-          notImplemented: ["team-auth-and-api-keys"]
+          notImplemented: ["rate-limiting-and-quotas"]
         }
       }).success
     ).toBe(true);

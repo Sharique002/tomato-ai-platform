@@ -2,83 +2,76 @@
 
 ## Purpose & Constraints
 
-Tomato AI is an **OpenAI-compatible LLM gateway** designed to serve **40 product teams** on a **₹0 development budget**:
+Tomato AI is an **OpenAI-compatible LLM gateway** for **40 product teams** operating under a **₹0 development budget**:
 
-- **Edge runtime:** Cloudflare Workers + Hono (`apps/gateway`)
-- **Language / runtime:** TypeScript + Node.js 22 for local tooling, tests, and CI
-- **Active chat providers (Phase 02A):**
-  - `groq` — `openai/gpt-oss-20b` via `https://api.groq.com/openai/v1/chat/completions`
-  - `cloudflare-workers-ai` — `@cf/zai-org/glm-4.7-flash` via `https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/v1/chat/completions`
-- **Local database lab:** PostgreSQL 16 + `pgvector 1.0.0` (provisioned and verified in `/home/shari/tomato-ai-lab`, container `tomato-ai-pgvector` on `127.0.0.1:55432`)
+- **Edge runtime:** Cloudflare Workers (`compatibility_flags = ["nodejs_compat"]`) + Hono (`apps/gateway`)
+- **Language / tooling:** TypeScript + Node.js 22
+- **Providers:**
+  - `groq` — `openai/gpt-oss-20b` (`https://api.groq.com/openai/v1/chat/completions`, `reasoning_effort: "low"`, `include_reasoning: false`, `max_completion_tokens`)
+  - `cloudflare-workers-ai` — `@cf/zai-org/glm-4.7-flash` (`https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/v1/chat/completions`, `chat_template_kwargs: { enable_thinking: false }`, `max_tokens`, Neuron metering separated into `meta.metering.neurons`)
+- **Database architecture:**
+  - **Local (verified):** PostgreSQL 16 + `pgvector 1.0.0` in `/home/shari/tomato-ai-lab` (`tomato-ai-pgvector` on `127.0.0.1:55432`)
+  - **Remote target:** Neon Free PostgreSQL (unpooled host for migrations and Hyperdrive origin) + Cloudflare Hyperdrive (`HYPERDRIVE` binding) using `node-postgres` (`pg` `^8.23.1`) over TCP
 
-## Phase 02A Request Flow
+## Multi-Tenant Request & Security Flow
 
 ```text
-OpenAI-compatible HTTP client
+Caller (OpenAI-compatible HTTP client with Authorization: Bearer tmt_...)
   │
   ▼
 apps/gateway (@tomato-ai/gateway)
-  ├── x-request-id middleware (echoes safe caller ID or generates UUID)
-  ├── GET  /health                  -> capability & status JSON
-  ├── GET  /api/eval/providers      -> gated by ENABLE_EVAL_ENDPOINTS="true"
+  ├── x-request-id middleware (echoes safe ID or generates UUID)
+  ├── GET  /health                  -> public (no API key required)
+  ├── GET  /api/eval/providers      -> ENABLE_EVAL_ENDPOINTS="true" only -> { providers: ["groq", "cloudflare-workers-ai"] }
+  ├── POST /api/eval/team           -> ENABLE_EVAL_ENDPOINTS="true" only -> creates team + hashed key -> { api_key: "tmt_..." }
   ├── POST /v1/chat/completions
-  │     1. Parse JSON & validate ChatCompletionRequestSchema
-  │     2. Deterministic model resolution (apps/gateway/src/routing.ts)
-  │        - groq/<model>                  -> groq
-  │        - cloudflare-workers-ai/<model> -> cloudflare-workers-ai
-  │        - openai/gpt-oss-20b            -> groq
-  │        - @cf/...                       -> cloudflare-workers-ai
-  │        - anything else                 -> 400 unsupported_model
-  │     3. Dispatch to adapter (non-stream JSON or incremental SSE)
-  │     4. Map ProviderAdapterError -> OpenAI error envelope + HTTP status
+  │     1. Extract Bearer token & validate `tmt_` format (401 on missing/malformed/invalid)
+  │     2. SHA-256 hash key via Web Crypto & call `app_authenticate_api_key(key_hash)`
+  │     3. Constant-time digest comparison & active/revoked check (401 on invalid/revoked)
+  │     4. Construct trusted TenantContext from DB only (never trusts client `team_id`)
+  │     5. Validate JSON & ChatCompletionRequestSchema (400 on invalid payload)
+  │     6. Resolve model deterministically (`apps/gateway/src/routing.ts`):
+  │        - Explicit: `groq/<model>`, `cloudflare-workers-ai/<model>`, `openai/gpt-oss-20b`, `@cf/...`
+  │        - `auto` or any unrecognized model name -> team's stored `defaultProvider` / `routingPolicy`
+  │     7. Dispatch to Groq or Cloudflare adapter (non-stream JSON or incremental SSE)
+  │     8. Echo `x-request-id`, `x-tomato-provider`, `x-tomato-routing-mode`
   ├── GET  /v1/models               -> 501 not_implemented_error
   └── POST /v1/embeddings           -> 501 not_implemented_error
-  │
-  ├──► packages/contracts (@tomato-ai/contracts)
-  │      Zod v4 schemas: messages (system/user/assistant/tool), tool_calls,
-  │      tool_choice, parallel_tool_calls, stream_options,
-  │      max_completion_tokens/max_tokens normalization, chunks, usage, errors
-  │
-  └──► packages/providers (@tomato-ai/providers)
-         ├── groq.ts                 (fetch adapter, GPT-OSS 20B defaults, SSE, errors)
-         ├── cloudflare-workers-ai.ts (REST adapter, GLM-4.7-Flash defaults, Neurons, SSE)
-         ├── normalize.ts            (OpenAI usage vs separate metering metadata)
-         ├── sse.ts                  (pre-first-event peek + incremental pass-through)
-         └── http.ts                 (timeout/AbortSignal + HTTP error normalization)
 ```
 
-## Model-Specific Behavior & Limitations
+## Database Schema & Row-Level Security (`packages/db`)
 
-| Provider ID | Default Model | Model-Specific Request Config | Token Field | Metering Metadata |
-|---|---|---|---|---|
-| `groq` | `openai/gpt-oss-20b` | `reasoning_effort: "low"`, `include_reasoning: false` (never sends `chat_template_kwargs`) | `max_completion_tokens` | Standard OpenAI `usage` + optional `*_tokens_details` |
-| `cloudflare-workers-ai` | `@cf/zai-org/glm-4.7-flash` | `chat_template_kwargs: { enable_thinking: false }` (only for GLM-4.7-Flash; never imposed on Groq) | `max_tokens` | Standard OpenAI `usage` separated from `meta.metering.neurons` (body or `cf-ai-neurons`/`x-neurons` header) |
+Migration `0001_teams_and_api_keys.sql` creates:
+- `schema_migrations` (`version`, `applied_at`) — inaccessible to the app role.
+- `teams` (`id UUID`, `name`, `rpm_limit`, `budget_inr NUMERIC(14,4)`, `blocked_topics TEXT[]`, `routing_policy`, `default_provider`, `created_at`, `updated_at`).
+- `api_keys` (`id UUID`, `team_id UUID FK`, `key_hash TEXT UNIQUE CHECK (~ '^[0-9a-f]{64}$')`, `key_prefix`, `active`, `created_at`, `last_used_at`, `revoked_at`, revoked/inactive CHECK constraint).
 
-Edge cases handled explicitly:
-- Missing upstream `usage` leaves `response.usage` omitted (never fabricated as zeros).
-- Empty assistant content (`""`) and `null` content with `tool_calls` are preserved verbatim.
-- Reasoning-only responses (`content: null`/`""` with non-empty `reasoning` or `reasoning_content`) do not crash and never inject reasoning text into `message.content`; `meta.reasoningPresent` and `meta.reasoningOnly` flag them cleanly.
-- Streaming SSE peeks only until the first valid non-error event so upstream HTTP/SSE errors before the first content event return proper HTTP JSON error envelopes rather than a broken `200 OK` stream. Subsequent events forward incrementally; no full-response buffering occurs. Mid-stream errors emit a sanitized OpenAI error SSE event without `[DONE]`, and never silently fall back after partial output.
-- Client cancellation aborts the upstream `AbortController` and cancels the upstream reader; timeouts clear timers cleanly and return `504 provider_timeout`.
+Security model:
+- **Restricted application role (`tomato_app`):** `LOGIN`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, `NOBYPASSRLS`. Has no direct `INSERT`/`DELETE` on `teams` or `api_keys` and no access to `schema_migrations`.
+- **`ENABLE` + `FORCE ROW LEVEL SECURITY`:** Enforced on both `teams` and `api_keys`. Policies require `id` / `team_id = NULLIF(current_setting('app.current_team_id', true), '')::uuid`. Unset context yields zero rows.
+- **Transaction pooling safety (Hyperdrive & `pg.Pool`):** All tenant-scoped queries run inside `withTenantTransaction()`, which issues `BEGIN`, `SELECT set_config('app.current_team_id', $1, true)` (`is_local = true`), executes queries, and `COMMIT`/`ROLLBACK`. PostgreSQL resets the setting automatically when the transaction ends, preventing cross-tenant context leakage across pooled connections.
+- **Per-operation Worker client (`createPgClientRunner`):** Opens a fresh `pg.Client` against `env.HYPERDRIVE.connectionString` (or `env.DATABASE_URL` locally) and closes it in `finally`, avoiding cross-request socket errors inside Cloudflare Worker isolates.
+- **Narrowly scoped `SECURITY DEFINER` entry points** (owned by migration owner, `SET search_path = public, pg_temp`, `REVOKE ALL FROM PUBLIC`, `GRANT EXECUTE` to `tomato_app` only):
+  - `app_authenticate_api_key(p_key_hash)` — exact 64-char SHA-256 lookup only; updates `last_used_at` for active unrevoked keys.
+  - `app_provision_team_with_key(...)` — atomic team + hashed key creation; stores only SHA-256 hash and short non-secret prefix.
 
-## Mandatory Requirements M1–M8 Status
+## Hyperdrive & Neon Deployment Notes
 
-> **Transparency Notice:** The external project brief file defining the exact verbatim wording of M1–M8 is not stored inside this repository or conversation transcript. M1's acceptance gate below reflects the explicit Phase 02A prompt requirements; M2–M8 labels reflect the deferred capability areas named in the prompt and should be reconciled against the external brief before Phase 02B/03.
+1. Create a dedicated restricted role in Neon Free PostgreSQL (never connect the Worker as the Neon owner/superuser).
+2. Run `npm run db:migrate` against Neon's **direct unpooled** connection string (never through Hyperdrive).
+3. Run `wrangler hyperdrive create` with Neon's **unpooled** host (no `-pooler` suffix) so Hyperdrive owns transaction pooling.
+4. For local `wrangler dev`, supply `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE` via untracked `.dev.vars` or shell env — never commit credentials into `wrangler.toml`.
+5. Note: In Cloudflare Workers, `node-postgres` (`pg` `8.16.3+`; this repo uses `8.23.1`) requires `compatibility_flags = ["nodejs_compat"]` (already enabled in `apps/gateway/wrangler.toml`). Do not use `@neondatabase/serverless` with Hyperdrive because Hyperdrive requires TCP.
 
-| ID | Module Scope | Current Status | Notes |
-|---|---|---|---|
-| **M1** | OpenAI-compatible gateway + multi-team auth & provisioning | **In Progress (NOT passed)** | Chat completions, SSE streaming, tool calling, and Groq/Cloudflare adapters are implemented & mock-tested in Phase 02A. Per-team API-key authentication, persistent team provisioning, and live gateway integration tests remain required before M1 passes. |
-| **M2** | Intelligent routing, fallback & chaos testing *(inferred)* | **Not Implemented** | Provider IDs (`groq`, `cloudflare-workers-ai`) match the planned chaos-header contract via `GET /api/eval/providers` (feature-flagged). |
-| **M3** | Rate limiting & per-team quotas *(inferred)* | **Not Implemented** | Deferred. |
-| **M4** | Tenant-isolated semantic caching (`pgvector`) *(inferred)* | **Not Implemented** | Local PostgreSQL 16 + `pgvector 1.0.0` lab verified in Phase 00-B. |
-| **M5** | Usage metering, Neurons tracking & billing/budgets *(inferred)* | **Not Implemented** | Phase 02A separates `meta.metering.neurons` from OpenAI `usage` as a clean prerequisite. |
-| **M6** | Observability, audit logging & tracing *(inferred)* | **Not Implemented** | Request ID propagation (`x-request-id`) is in place as baseline. |
-| **M7** | Prompt evaluation & quality benchmarks *(inferred)* | **Not Implemented** | Only gated `GET /api/eval/providers` exists. |
-| **M8** | Admin dashboard & self-service controls *(inferred)* | **Not Implemented** | Deferred. |
+## Mandatory Requirements M1–M8 Overview
 
-## Security & Secrets Separation
-
-- Upstream credentials (`GROQ_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`) are injected via Worker bindings (`c.env`) or local `.dev.vars` (Git-ignored).
-- Error messages redact Bearer tokens, `Authorization` headers, `gsk_*` keys, and configured secret strings before returning errors.
-- No paid providers or automatic paid fallbacks exist; unsupported models return `400 unsupported_model`.
-- Real local PostgreSQL credentials stay exclusively in `/home/shari/tomato-ai-lab/.env.local` (mode `600`).
+| ID | Capability Area | Status |
+|---|---|---|
+| **M1** | OpenAI-compatible gateway, streaming, tool calling, persistent team provisioning & API-key auth | `IMPLEMENTED` / `TESTED` (local PG + mocked providers); pending `LIVE_VERIFIED` through gateway with real Groq/Cloudflare credentials |
+| **M2** | Intelligent routing (`cheapest`, `fastest`, `best_quality`), retries, circuit breakers & fallback | Not started (schema stores `routing_policy` and `default_provider`; `auto` routes deterministically via `default_provider`) |
+| **M3** | Per-team rate limiting (`rpm_limit`) & concurrency controls | Not started (`rpm_limit` stored & returned in trusted `TenantContext`) |
+| **M4** | Tenant-isolated semantic caching (`pgvector`) | Not started (Phase 00-B local `pgvector 1.0.0` lab ready) |
+| **M5** | Usage metering, Neurons tracking & INR budgets (`budget_inr`) | Not started (`budget_inr` stored as `NUMERIC(14,4)`; adapter separates `meta.metering.neurons`) |
+| **M6** | Content/topic policy enforcement (`blocked_topics`) & guardrails | Not started (`blocked_topics` stored & returned in trusted `TenantContext`) |
+| **M7** | Observability, audit logging & prompt evaluation harness | Not started (`x-request-id` and feature-flagged `/api/eval/*` hooks implemented) |
+| **M8** | Admin dashboard & self-service team management | Not started |

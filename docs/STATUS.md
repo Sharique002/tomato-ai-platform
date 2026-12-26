@@ -1,33 +1,29 @@
-# Tomato AI — Capability & Verification Status
+# Tomato AI — Status & M1 Acceptance Matrix
 
-**Last Updated:** 2026-12-26 (Phase 02A)
+**Last Updated:** 2026-12-26 (Phase 02B)
 **Budget:** ₹0 local development only
-**M1 Gate Status:** **NOT PASSED** (requires per-team API-key authentication, persistent team provisioning, and live gateway integration verification of streaming + tool calling)
+**Status Taxonomy:** `IMPLEMENTED` · `TESTED` · `LIVE_VERIFIED`
 
-## Legend
+## M1 Acceptance Matrix
 
-- **Implemented:** Production-path code exists in this repository.
-- **Mock-Tested:** Covered by automated Vitest tests with mocked `fetch` (zero inference quota spent).
-- **Live-Verified (External):** Previously verified outside this repository by the project owner.
-- **Live-Verified (Gateway):** Verified end-to-end through `apps/gateway` against real upstream providers.
+| Requirement | Status | Evidence |
+|---|---|---|
+| Local PostgreSQL 16 + `pgvector 1.0.0` lab | `LIVE_VERIFIED` | Phase 00-B `tomato-ai-pgvector` (`127.0.0.1:55432`, volume `tomato_ai_pgdata`) |
+| Versioned SQL migration (`teams`, `api_keys`, indexes, constraints, `NUMERIC(14,4)`) | `LIVE_VERIFIED` | `0001_teams_and_api_keys.sql` applied & idempotency re-verified on local PostgreSQL 16 |
+| Restricted non-owner DB role (`tomato_app`, `NOSUPERUSER`, `NOBYPASSRLS`) | `LIVE_VERIFIED` | Role attributes verified in `pg_roles`; `42501` denied on `schema_migrations` & direct `INSERT` |
+| `ENABLE` + `FORCE ROW LEVEL SECURITY` + transaction-local `set_config(..., true)` | `LIVE_VERIFIED` | Verified in `pg_class` / `pg_policies` and pooled single-connection reuse test (`npm run test:pg`) |
+| Web Crypto `tmt_` API key generation, SHA-256 hashing & constant-time compare | `TESTED` | Unit tested in `packages/db/tests/db.unit.test.ts`; hash-only DB storage verified in `test:pg` |
+| Bearer auth middleware (missing/malformed/invalid/revoked -> OpenAI `401`) | `TESTED` | Verified in `gateway.contract.test.ts` and `postgres.rls.test.ts` |
+| `POST /api/eval/team` (flag-gated, optional fields, exact `{ api_key }`) | `LIVE_VERIFIED` (local DB) | Verified `404` when off, `201 { api_key }` when on, defaults + custom fields, persisted in PG |
+| `GET /api/eval/providers` (flag-gated, exact provider IDs) | `TESTED` | Returns `404` when off; `200 { providers: ["groq", "cloudflare-workers-ai"] }` when on |
+| Team policy & `model: "auto"` / unrecognized model routing | `TESTED` | Verified in `gateway.contract.test.ts` and `postgres.rls.test.ts` (Team A -> `groq`, Team B -> `cloudflare-workers-ai`) |
+| `POST /v1/chat/completions` Groq adapter (`openai/gpt-oss-20b`) | `TESTED` (mocked) | External API previously verified; live authenticated gateway test awaiting `GROQ_API_KEY` |
+| `POST /v1/chat/completions` Cloudflare adapter (`@cf/zai-org/glm-4.7-flash`) | `TESTED` (mocked) | External API previously verified; live authenticated gateway test awaiting Cloudflare creds |
+| SSE streaming & tool calling through authenticated gateway | `TESTED` (mocked) | Live gateway E2E verification pending free-tier credentials (`npm run test:live`) |
+| Remote Neon Free PostgreSQL + Cloudflare Hyperdrive deployment | `IMPLEMENTED` (code/config) | `pg` + `nodejs_compat` + `HYPERDRIVE` binding abstraction ready; Neon/CF credentials unavailable locally |
 
-## Status Table
+## Overall M1 Verdict
 
-| Capability | Implemented | Mock-Tested | Live-Verified (External) | Live-Verified (Gateway) | Notes |
-|---|---|---|---|---|---|
-| Monorepo, TS strict, CI | Yes | N/A | N/A | N/A | `npm ci`, `typecheck`, `test` in `.github/workflows/ci.yml` |
-| Phase 00-B PostgreSQL 16 + `pgvector 1.0.0` lab | External (`/home/shari/tomato-ai-lab`) | N/A | Yes | N/A | Container `tomato-ai-pgvector` on `127.0.0.1:55432` |
-| OpenAI-compatible Zod contracts (messages, tools, usage, errors, chunks) | Yes | Yes | N/A | N/A | `@tomato-ai/contracts` |
-| Groq adapter (`openai/gpt-oss-20b`, `reasoning_effort=low`, `include_reasoning=false`) | Yes | Yes | Yes (per Phase 02A brief) | No | Run `npm run test:live` with `RUN_LIVE_PROVIDER_TESTS=true` |
-| Cloudflare Workers AI REST adapter (`@cf/zai-org/glm-4.7-flash`, `enable_thinking=false`) | Yes | Yes | Yes (per Phase 02A brief) | No | Separates `meta.metering.neurons` from OpenAI `usage` |
-| `POST /v1/chat/completions` (non-streaming) | Yes | Yes | N/A | No | Deterministic model resolution; no fallback |
-| `POST /v1/chat/completions` (SSE streaming) | Yes | Yes | N/A | No | Incremental pass-through, `[DONE]`, pre-event error handling, abort propagation |
-| `POST /v1/chat/completions` (function / tool calling) | Yes | Yes | N/A | No | Preserves `tool_calls`, `tool_call_id`, `tool_choice`, `parallel_tool_calls` |
-| `GET /api/eval/providers` | Yes | Yes | N/A | N/A | Disabled unless `ENABLE_EVAL_ENDPOINTS=true`; returns `["groq","cloudflare-workers-ai"]` |
-| `GET /v1/models` | No (`501`) | Yes | No | No | Deferred |
-| `POST /v1/embeddings` | No (`501`) | Yes | No | No | Deferred |
-| Per-team API-key auth & persistent team provisioning | No | No | No | No | Next milestone to complete M1 |
-| Routing, fallback, chaos header handling | No | No | No | No | Deferred |
-| Rate limiting, quotas, billing/budgets | No | No | No | No | Deferred |
-| Semantic caching (`pgvector`) | No | No | No | No | Deferred |
-| Prompt evaluation & admin dashboard | No | No | No | No | Deferred |
+**M1 is NOT marked `LIVE_VERIFIED` / Passed yet.** All code, migrations, RLS protections, auth middleware, evaluator hooks, and PostgreSQL integration tests pass locally; the remaining items to close M1 are:
+1. Run `RUN_LIVE_PROVIDER_TESTS=true npm run test:live` with real free-tier `GROQ_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, and `CLOUDFLARE_API_TOKEN` against the local gateway + `tomato_app` PostgreSQL role.
+2. Provision Neon Free PostgreSQL + Cloudflare Hyperdrive (`wrangler hyperdrive create` using Neon's unpooled URL) once remote credentials are available.

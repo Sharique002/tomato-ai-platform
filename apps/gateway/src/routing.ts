@@ -1,4 +1,4 @@
-import type { ProviderId } from "@tomato-ai/contracts";
+import type { ProviderId, RoutingPolicy, TeamPolicy } from "@tomato-ai/contracts";
 import {
   CLOUDFLARE_DEFAULT_CHAT_MODEL,
   GROQ_DEFAULT_MODEL
@@ -8,6 +8,8 @@ export interface ResolvedProviderModel {
   readonly provider: ProviderId;
   readonly model: string;
   readonly requestedModel: string;
+  readonly resolvedBy: "explicit" | "team_policy";
+  readonly routingPolicy?: RoutingPolicy;
 }
 
 export interface ModelResolutionOptions {
@@ -16,14 +18,7 @@ export interface ModelResolutionOptions {
 }
 
 /**
- * Deterministic provider/model resolution for Phase 02A.
- * Does NOT perform dynamic routing, load balancing, or fallback.
- *
- * Supported model formats:
- * - `groq/<model>` -> provider `groq`, upstream model `<model>`
- * - `cloudflare-workers-ai/<model>` -> provider `cloudflare-workers-ai`, upstream model `<model>`
- * - `openai/gpt-oss-20b` (or configured GROQ_MODEL) -> provider `groq`
- * - `@cf/...` (including `@cf/zai-org/glm-4.7-flash`) -> provider `cloudflare-workers-ai`
+ * Deterministic explicit provider/model resolution (Phase 02A behavior preserved).
  */
 export function resolveProviderAndModel(
   requestedModel: string,
@@ -43,7 +38,7 @@ export function resolveProviderAndModel(
     if (!model) {
       return null;
     }
-    return { provider: "groq", model, requestedModel };
+    return { provider: "groq", model, requestedModel, resolvedBy: "explicit" };
   }
 
   if (trimmed.startsWith("cloudflare-workers-ai/")) {
@@ -51,11 +46,21 @@ export function resolveProviderAndModel(
     if (!model) {
       return null;
     }
-    return { provider: "cloudflare-workers-ai", model, requestedModel };
+    return {
+      provider: "cloudflare-workers-ai",
+      model,
+      requestedModel,
+      resolvedBy: "explicit"
+    };
   }
 
   if (trimmed === groqDefault || trimmed === GROQ_DEFAULT_MODEL) {
-    return { provider: "groq", model: trimmed, requestedModel };
+    return {
+      provider: "groq",
+      model: trimmed,
+      requestedModel,
+      resolvedBy: "explicit"
+    };
   }
 
   if (
@@ -66,9 +71,53 @@ export function resolveProviderAndModel(
     return {
       provider: "cloudflare-workers-ai",
       model: trimmed,
-      requestedModel
+      requestedModel,
+      resolvedBy: "explicit"
     };
   }
 
   return null;
+}
+
+/**
+ * Resolves a requested model using explicit provider/model rules first, and
+ * falls back deterministically to the authenticated team's stored routing
+ * policy/default provider for `"auto"` or any unrecognized model name.
+ *
+ * Does NOT invent price, latency, or quality measurements (prepared for M2).
+ */
+export function resolveModelForTeam(
+  requestedModel: string,
+  teamPolicy: Pick<TeamPolicy, "routingPolicy" | "defaultProvider">,
+  options: ModelResolutionOptions = {}
+): ResolvedProviderModel | null {
+  const trimmed = requestedModel.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  // Reject malformed explicit provider prefixes like "groq/" or "cloudflare-workers-ai/".
+  if (trimmed === "groq/" || trimmed === "cloudflare-workers-ai/") {
+    return null;
+  }
+
+  const explicit = resolveProviderAndModel(trimmed, options);
+  if (explicit) {
+    return explicit;
+  }
+
+  const groqDefault = options.groqDefaultModel ?? GROQ_DEFAULT_MODEL;
+  const cfDefault =
+    options.cloudflareDefaultModel ?? CLOUDFLARE_DEFAULT_CHAT_MODEL;
+
+  const provider = teamPolicy.defaultProvider;
+  const model = provider === "groq" ? groqDefault : cfDefault;
+
+  return {
+    provider,
+    model,
+    requestedModel,
+    resolvedBy: "team_policy",
+    routingPolicy: teamPolicy.routingPolicy
+  };
 }

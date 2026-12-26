@@ -30,12 +30,59 @@ export const OpenAiErrorEnvelopeSchema = z.object({
 });
 export type OpenAiErrorEnvelope = z.infer<typeof OpenAiErrorEnvelopeSchema>;
 
+export const RoutingPolicySchema = z.enum([
+  "balanced",
+  "cheapest",
+  "fastest",
+  "best_quality"
+]);
+export type RoutingPolicy = z.infer<typeof RoutingPolicySchema>;
+
+export const TeamPolicySchema = z.object({
+  name: z.string().min(1).max(128),
+  rpmLimit: z.number().int().positive().max(100_000),
+  budgetInr: z.string().regex(/^\d+(\.\d{1,4})?$/),
+  blockedTopics: z.array(z.string().min(1).max(64)),
+  routingPolicy: RoutingPolicySchema,
+  defaultProvider: z.enum(["groq", "cloudflare-workers-ai"])
+});
+export type TeamPolicy = z.infer<typeof TeamPolicySchema>;
+
 export const TenantContextSchema = z.object({
   teamId: z.string().min(1).max(128),
   requestId: z.string().min(1).max(128),
-  apiKeyId: z.string().min(1).max(128).optional()
+  apiKeyId: z.string().min(1).max(128).optional(),
+  policy: TeamPolicySchema.optional()
 });
 export type TenantContext = z.infer<typeof TenantContextSchema>;
+
+export const EvalTeamRequestSchema = z.object({
+  rpm: z.number().int().positive().max(100_000).optional(),
+  budget_inr: z
+    .number()
+    .finite()
+    .nonnegative()
+    .max(9_999_999_999)
+    .refine(
+      (val) => {
+        const str = val.toString();
+        if (str.includes("e") || str.includes("E")) {
+          return false;
+        }
+        const dot = str.indexOf(".");
+        return dot === -1 || str.length - dot - 1 <= 4;
+      },
+      { message: "budget_inr supports at most 4 decimal places." }
+    )
+    .optional(),
+  blocked_topics: z.array(z.string().trim().min(1).max(64)).max(50).optional()
+});
+export type EvalTeamRequest = z.infer<typeof EvalTeamRequestSchema>;
+
+export const EvalTeamResponseSchema = z.object({
+  api_key: z.string().regex(/^tmt_[A-Za-z0-9_-]{32,128}$/)
+});
+export type EvalTeamResponse = z.infer<typeof EvalTeamResponseSchema>;
 
 export const HealthResponseSchema = z.object({
   status: z.literal("ok"),
