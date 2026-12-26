@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  EmbeddingResponseSchema,
   resolveMaxCompletionTokens,
   type ChatCompletionRequest,
   type ChatCompletionResponse,
@@ -8,14 +9,17 @@ import {
   type ProviderCapabilities,
   type ProviderHealthStatus
 } from "@tomato-ai/contracts";
-import { NotImplementedProviderError, ProviderAdapterError } from "./errors";
+import { ProviderAdapterError } from "./errors";
 import {
   createTimeoutAbortHandle,
   extractUpstreamRequestId,
   mapAbortOrNetworkError,
   normalizeProviderHttpError
 } from "./http";
-import { normalizeChatCompletionResponse } from "./normalize";
+import {
+  extractUsageAndMetering,
+  normalizeChatCompletionResponse
+} from "./normalize";
 import { openOpenAiSseStream } from "./sse";
 import type {
   EmbeddingProviderAdapter,
@@ -28,6 +32,7 @@ import type {
 
 export const CLOUDFLARE_DEFAULT_CHAT_MODEL = "@cf/zai-org/glm-4.7-flash";
 export const CLOUDFLARE_DEFAULT_EMBEDDING_MODEL = "@cf/baai/bge-small-en-v1.5";
+export const CLOUDFLARE_BGE_SMALL_DIMENSIONS = 384;
 
 /**
  * Minimal runtime-agnostic structural interface matching Cloudflare Workers' Ai binding.
@@ -70,6 +75,13 @@ export function buildCloudflareEndpointUrl(
   accountId: string
 ): string {
   return `${baseUrl.replace(/\/+$/, "")}/accounts/${encodeURIComponent(accountId)}/ai/v1/chat/completions`;
+}
+
+export function buildCloudflareEmbeddingsEndpointUrl(
+  baseUrl: string,
+  accountId: string
+): string {
+  return `${baseUrl.replace(/\/+$/, "")}/accounts/${encodeURIComponent(accountId)}/ai/v1/embeddings`;
 }
 
 export function buildCloudflareRequestBody(
@@ -126,6 +138,46 @@ export function buildCloudflareRequestBody(
   return body;
 }
 
+function validateEmbeddingVectors(
+  provider: "cloudflare-workers-ai",
+  response: EmbeddingResponse,
+  expectedDimensions: number
+): void {
+  for (const item of response.data) {
+    if (item.embedding.length !== expectedDimensions) {
+      throw new ProviderAdapterError(
+        provider,
+        `Embedding dimension mismatch: expected ${expectedDimensions}, received ${item.embedding.length}.`,
+        "invalid_embedding_dimension",
+        502,
+        false
+      );
+    }
+    let normSq = 0;
+    for (const val of item.embedding) {
+      if (typeof val !== "number" || !Number.isFinite(val)) {
+        throw new ProviderAdapterError(
+          provider,
+          "Embedding vector contains a non-finite numeric value.",
+          "invalid_embedding_vector",
+          502,
+          false
+        );
+      }
+      normSq += val * val;
+    }
+    if (normSq === 0) {
+      throw new ProviderAdapterError(
+        provider,
+        "Embedding vector must be non-zero for cosine similarity.",
+        "invalid_embedding_vector",
+        502,
+        false
+      );
+    }
+  }
+}
+
 export function createCloudflareWorkersAiAdapter(
   input: Partial<CloudflareWorkersAiConfig> = {},
   options: ProviderAdapterOptions = {}
@@ -133,7 +185,12 @@ export function createCloudflareWorkersAiAdapter(
   const config = Object.freeze(CloudflareWorkersAiConfigSchema.parse(input));
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
 
-  const requireCredentials = (): { accountId: string; apiToken: string; url: string } => {
+  const requireCredentials = (): {
+    accountId: string;
+    apiToken: string;
+    chatUrl: string;
+    embeddingsUrl: string;
+  } => {
     if (!config.accountId || !config.apiToken) {
       throw new ProviderAdapterError(
         "cloudflare-workers-ai",
@@ -146,7 +203,11 @@ export function createCloudflareWorkersAiAdapter(
     return {
       accountId: config.accountId,
       apiToken: config.apiToken,
-      url: buildCloudflareEndpointUrl(config.baseUrl, config.accountId)
+      chatUrl: buildCloudflareEndpointUrl(config.baseUrl, config.accountId),
+      embeddingsUrl: buildCloudflareEmbeddingsEndpointUrl(
+        config.baseUrl,
+        config.accountId
+      )
     };
   };
 
@@ -159,14 +220,14 @@ export function createCloudflareWorkersAiAdapter(
       request: ChatCompletionRequest,
       context: ProviderRequestContext
     ): Promise<ProviderAdapterResult<ChatCompletionResponse>> {
-      const { apiToken, url } = requireCredentials();
+      const { apiToken, chatUrl } = requireCredentials();
       const startedAt = Date.now();
       const timeoutMs = context.timeoutMs ?? config.timeoutMs;
       const abortHandle = createTimeoutAbortHandle(timeoutMs, context.signal);
       const secrets = [apiToken];
 
       try {
-        const res = await fetchFn(url, {
+        const res = await fetchFn(chatUrl, {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -235,7 +296,7 @@ export function createCloudflareWorkersAiAdapter(
       request: ChatCompletionRequest,
       context: ProviderRequestContext
     ): Promise<ProviderStreamResult> {
-      const { apiToken, url } = requireCredentials();
+      const { apiToken, chatUrl } = requireCredentials();
       const startedAt = Date.now();
       const timeoutMs = context.timeoutMs ?? config.timeoutMs;
       const abortHandle = createTimeoutAbortHandle(timeoutMs, context.signal);
@@ -243,7 +304,7 @@ export function createCloudflareWorkersAiAdapter(
 
       let res: Response;
       try {
-        res = await fetchFn(url, {
+        res = await fetchFn(chatUrl, {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -298,13 +359,117 @@ export function createCloudflareWorkersAiAdapter(
     },
 
     async createEmbedding(
-      _request: EmbeddingRequest,
-      _context: ProviderRequestContext
+      request: EmbeddingRequest,
+      context: ProviderRequestContext
     ): Promise<ProviderAdapterResult<EmbeddingResponse>> {
-      throw new NotImplementedProviderError(
-        "cloudflare-workers-ai",
-        "createEmbedding"
-      );
+      const { apiToken, embeddingsUrl } = requireCredentials();
+      const startedAt = Date.now();
+      const timeoutMs = context.timeoutMs ?? config.timeoutMs;
+      const abortHandle = createTimeoutAbortHandle(timeoutMs, context.signal);
+      const secrets = [apiToken];
+      const model = request.model || config.defaultEmbeddingModel;
+      const expectedDimensions =
+        request.dimensions ??
+        (model === CLOUDFLARE_DEFAULT_EMBEDDING_MODEL
+          ? CLOUDFLARE_BGE_SMALL_DIMENSIONS
+          : undefined);
+
+      try {
+        const res = await fetchFn(embeddingsUrl, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${apiToken}`
+          },
+          body: JSON.stringify({
+            model,
+            input: request.input
+          }),
+          signal: abortHandle.signal
+        });
+
+        if (!res.ok) {
+          const text = await res.text();
+          throw normalizeProviderHttpError(
+            "cloudflare-workers-ai",
+            res.status,
+            text,
+            res.headers,
+            secrets
+          );
+        }
+
+        let rawPayload: unknown;
+        try {
+          rawPayload = await res.json();
+        } catch (err) {
+          throw new ProviderAdapterError(
+            "cloudflare-workers-ai",
+            "Cloudflare Workers AI returned invalid embeddings JSON.",
+            "invalid_provider_response",
+            502,
+            false,
+            { cause: err }
+          );
+        }
+
+        const parsed = EmbeddingResponseSchema.safeParse(rawPayload);
+        if (!parsed.success) {
+          throw new ProviderAdapterError(
+            "cloudflare-workers-ai",
+            "Cloudflare Workers AI embeddings response failed schema validation.",
+            "invalid_provider_response",
+            502,
+            false
+          );
+        }
+
+        if (expectedDimensions !== undefined) {
+          validateEmbeddingVectors(
+            "cloudflare-workers-ai",
+            parsed.data,
+            expectedDimensions
+          );
+        } else {
+          // Always reject zero vectors and non-finite entries even for custom models
+          for (const item of parsed.data.data) {
+            validateEmbeddingVectors(
+              "cloudflare-workers-ai",
+              { ...parsed.data, data: [item] },
+              item.embedding.length
+            );
+          }
+        }
+
+        const rawObj =
+          typeof rawPayload === "object" && rawPayload !== null
+            ? (rawPayload as Record<string, unknown>)
+            : undefined;
+        const { metering } = extractUsageAndMetering(
+          rawObj?.usage,
+          rawObj,
+          res.headers
+        );
+
+        return {
+          data: parsed.data,
+          meta: {
+            provider: "cloudflare-workers-ai",
+            upstreamRequestId: extractUpstreamRequestId(res.headers),
+            latencyMs: Date.now() - startedAt,
+            metering
+          }
+        };
+      } catch (err) {
+        throw mapAbortOrNetworkError(
+          "cloudflare-workers-ai",
+          err,
+          abortHandle,
+          secrets
+        );
+      } finally {
+        abortHandle.cleanup();
+      }
     },
 
     async healthCheck(): Promise<ProviderHealthStatus> {
@@ -319,7 +484,7 @@ export function createCloudflareWorkersAiAdapter(
       return {
         provider: "cloudflare-workers-ai",
         status: "configured",
-        detail: `Cloudflare Workers AI REST adapter configured for default model ${config.defaultChatModel}.`
+        detail: `Cloudflare Workers AI REST adapter configured for chat ${config.defaultChatModel} and embeddings ${config.defaultEmbeddingModel}.`
       };
     }
   };

@@ -16,6 +16,10 @@ CIRCUIT_BREAKER_COOLDOWN_MS = "30000"
 # Set ENFORCE_INR_BUDGET = "true" together with verified PROVIDER_COST_PROFILES_JSON and USD_TO_INR_RATE.
 # No vendor prices are hardcoded or invented here.
 ENFORCE_INR_BUDGET = "false"
+# M4 tenant-isolated semantic cache defaults (uses @cf/baai/bge-small-en-v1.5, 384-d).
+SEMANTIC_CACHE_ENABLED = "true"
+SEMANTIC_CACHE_SIMILARITY_THRESHOLD = "0.92"
+SEMANTIC_CACHE_TTL_SECONDS = "300"
 
 # Production Neon PostgreSQL via Cloudflare Hyperdrive (use Neon's UNPOOLED connection string):
 # [[hyperdrive]]

@@ -35,7 +35,8 @@ describe("@tomato-ai/gateway contract tests (Phase 02A + 02B)", () => {
     expect(parsed.capabilities.implemented).toContain("per-key-rpm-rate-limiting");
     expect(parsed.capabilities.implemented).toContain("team-token-budget-reservations");
     expect(parsed.capabilities.implemented).toContain("inr-budget-accounting");
-    expect(parsed.capabilities.notImplemented).toContain("semantic-cache-pgvector");
+    expect(parsed.capabilities.implemented).toContain("semantic-cache-pgvector");
+    expect(parsed.capabilities.notImplemented).not.toContain("semantic-cache-pgvector");
   });
 
   it("propagates safe x-request-id and replaces unsafe values", async () => {

@@ -25,6 +25,9 @@ export interface GatewayBindings {
   PROVIDER_COST_PROFILES_JSON?: string;
   USD_TO_INR_RATE?: string;
   ENFORCE_INR_BUDGET?: string;
+  SEMANTIC_CACHE_ENABLED?: string;
+  SEMANTIC_CACHE_SIMILARITY_THRESHOLD?: string;
+  SEMANTIC_CACHE_TTL_SECONDS?: string;
   AI?: WorkersAiBinding;
 }
 

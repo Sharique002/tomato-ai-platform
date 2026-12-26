@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from "vitest";
 import {
   CLOUDFLARE_DEFAULT_CHAT_MODEL,
   GROQ_DEFAULT_MODEL,
-  NotImplementedProviderError,
   ProviderAdapterError,
   ProviderRegistry,
   buildCloudflareEndpointUrl,
@@ -104,17 +103,163 @@ describe("@tomato-ai/providers registry & configuration", () => {
     ).toBe("configured");
   });
 
-  it("keeps Cloudflare embeddings explicitly not implemented in Phase 02A", async () => {
-    const cf = createCloudflareWorkersAiAdapter({
-      accountId: "acct-test-123",
-      apiToken: "cf-test-token-123456"
-    });
+  it("calls Cloudflare Workers AI /ai/v1/embeddings and validates 384-d finite vectors", async () => {
+    const vec384 = Array.from({ length: 384 }, (_, i) => (i === 0 ? 1 : 0));
+    const cf = createCloudflareWorkersAiAdapter(
+      { accountId: "acct-test-123", apiToken: "cf-test-token-123456" },
+      {
+        fetchImpl: async (input) => {
+          expect(String(input)).toBe(
+            "https://api.cloudflare.com/client/v4/accounts/acct-test-123/ai/v1/embeddings"
+          );
+          return new Response(
+            JSON.stringify({
+              object: "list",
+              model: "@cf/baai/bge-small-en-v1.5",
+              data: [{ object: "embedding", index: 0, embedding: vec384 }],
+              usage: { prompt_tokens: 2, total_tokens: 2 }
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+      }
+    );
+    const res = await cf.createEmbedding(
+      { model: "@cf/baai/bge-small-en-v1.5", input: "tomato", encoding_format: "float" },
+      TEST_CONTEXT
+    );
+    expect(res.data.data[0]?.embedding).toHaveLength(384);
+  });
+
+  it("rejects wrong-dimension, zero, quota-exhausted, timed-out, and unauthorized Cloudflare embedding responses", async () => {
+    // Wrong dimension (3 instead of 384)
+    const badDimCf = createCloudflareWorkersAiAdapter(
+      { accountId: "acct-dim", apiToken: "cf-dim-token-123456" },
+      {
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              object: "list",
+              model: "@cf/baai/bge-small-en-v1.5",
+              data: [{ object: "embedding", index: 0, embedding: [1, 0, 0] }],
+              usage: { prompt_tokens: 2, total_tokens: 2 }
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          )
+      }
+    );
     await expect(
-      cf.createEmbedding(
+      badDimCf.createEmbedding(
         { model: "@cf/baai/bge-small-en-v1.5", input: "tomato", encoding_format: "float" },
         TEST_CONTEXT
       )
-    ).rejects.toBeInstanceOf(NotImplementedProviderError);
+    ).rejects.toMatchObject({ code: "invalid_embedding_dimension", statusCode: 502 });
+
+    // Zero vector (invalid for cosine similarity)
+    const zeroVec = Array.from({ length: 384 }, () => 0);
+    const zeroCf = createCloudflareWorkersAiAdapter(
+      { accountId: "acct-zero", apiToken: "cf-zero-token-123456" },
+      {
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              object: "list",
+              model: "@cf/baai/bge-small-en-v1.5",
+              data: [{ object: "embedding", index: 0, embedding: zeroVec }],
+              usage: { prompt_tokens: 2, total_tokens: 2 }
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          )
+      }
+    );
+    await expect(
+      zeroCf.createEmbedding(
+        { model: "@cf/baai/bge-small-en-v1.5", input: "tomato", encoding_format: "float" },
+        TEST_CONTEXT
+      )
+    ).rejects.toMatchObject({ code: "invalid_embedding_vector", statusCode: 502 });
+
+    // Invalid response shape
+    const badShapeCf = createCloudflareWorkersAiAdapter(
+      { accountId: "acct-shape", apiToken: "cf-shape-token-123456" },
+      {
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ wrong: true }), {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          })
+      }
+    );
+    await expect(
+      badShapeCf.createEmbedding(
+        { model: "@cf/baai/bge-small-en-v1.5", input: "tomato", encoding_format: "float" },
+        TEST_CONTEXT
+      )
+    ).rejects.toMatchObject({ code: "invalid_provider_response", statusCode: 502 });
+
+    // HTTP 429 free-quota exhaustion
+    const quotaCf = createCloudflareWorkersAiAdapter(
+      { accountId: "acct-429", apiToken: "cf-429-token-123456" },
+      {
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ errors: [{ message: "daily neuron allocation exceeded" }] }), {
+            status: 429,
+            headers: { "content-type": "application/json", "retry-after": "60" }
+          })
+      }
+    );
+    await expect(
+      quotaCf.createEmbedding(
+        { model: "@cf/baai/bge-small-en-v1.5", input: "tomato", encoding_format: "float" },
+        TEST_CONTEXT
+      )
+    ).rejects.toMatchObject({ statusCode: 429, retryable: true });
+
+    // Secret redaction on HTTP 401
+    const secret = "cf_embed_secret_value_do_not_leak";
+    const authCf = createCloudflareWorkersAiAdapter(
+      { accountId: "acct-401", apiToken: secret },
+      {
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ errors: [{ message: `Invalid token ${secret}` }] }), {
+            status: 401,
+            headers: { "content-type": "application/json" }
+          })
+      }
+    );
+    try {
+      await authCf.createEmbedding(
+        { model: "@cf/baai/bge-small-en-v1.5", input: "tomato", encoding_format: "float" },
+        TEST_CONTEXT
+      );
+      throw new Error("Expected 401 error");
+    } catch (err) {
+      expect(err).toBeInstanceOf(ProviderAdapterError);
+      expect((err as ProviderAdapterError).statusCode).toBe(502);
+      expect((err as ProviderAdapterError).retryable).toBe(false);
+      expect((err as ProviderAdapterError).message).not.toContain(secret);
+    }
+
+    // Timeout abort handling
+    const timeoutCf = createCloudflareWorkersAiAdapter(
+      { accountId: "acct-to", apiToken: "cf-to-token-123456", timeoutMs: 25 },
+      {
+        fetchImpl: async (_input, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              const err = new Error("aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          })
+      }
+    );
+    await expect(
+      timeoutCf.createEmbedding(
+        { model: "@cf/baai/bge-small-en-v1.5", input: "tomato", encoding_format: "float" },
+        { ...TEST_CONTEXT, timeoutMs: 25 }
+      )
+    ).rejects.toMatchObject({ code: "provider_timeout", retryable: true });
   });
 });
 

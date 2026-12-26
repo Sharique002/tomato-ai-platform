@@ -52,13 +52,20 @@ try {
   for (const tbl of [
     "api_key_rate_windows",
     "team_usage_periods",
-    "usage_ledger"
+    "usage_ledger",
+    "semantic_cache_stats"
   ]) {
     const reg = await client.query("SELECT to_regclass($1) AS r", [`public.${tbl}`]);
     if (reg.rows[0]?.r) {
       await client.query(`REVOKE ALL ON TABLE ${tbl} FROM ${ident}`);
       await client.query(`GRANT SELECT, INSERT, UPDATE ON TABLE ${tbl} TO ${ident}`);
     }
+  }
+
+  const cacheEntriesReg = await client.query("SELECT to_regclass('public.semantic_cache_entries') AS r");
+  if (cacheEntriesReg.rows[0]?.r) {
+    await client.query(`REVOKE ALL ON TABLE semantic_cache_entries FROM ${ident}`);
+    await client.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE semantic_cache_entries TO ${ident}`);
   }
 
   await client.query(

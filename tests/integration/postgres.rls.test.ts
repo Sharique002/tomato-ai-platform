@@ -2,10 +2,13 @@ import pg from "pg";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import {
   ChatCompletionResponseSchema,
-  EvalTeamResponseSchema
+  EvalTeamResponseSchema,
+  SemanticCacheStatsSchema
 } from "@tomato-ai/contracts";
 import {
+  createPostgresSemanticCacheRepository,
   createPostgresTeamRepository,
+  getUtcMonthPeriodStart,
   hashApiKey,
   withTenantTransaction
 } from "@tomato-ai/db";
@@ -59,7 +62,9 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
         "api_keys",
         "api_key_rate_windows",
         "team_usage_periods",
-        "usage_ledger"
+        "usage_ledger",
+        "semantic_cache_entries",
+        "semantic_cache_stats"
       ]) {
         expect((await pool.query(`SELECT * FROM ${tbl}`)).rowCount).toBe(0);
       }
@@ -509,7 +514,8 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
         }
       ]),
       USD_TO_INR_RATE: "84",
-      ENFORCE_INR_BUDGET: "false"
+      ENFORCE_INR_BUDGET: "false",
+      SEMANTIC_CACHE_ENABLED: "false"
     };
     const allowedRes = await app.request(
       "/v1/chat/completions",
@@ -531,5 +537,240 @@ describe.skipIf(!enabled)("PostgreSQL 16 RLS, concurrency & M3 integration tests
       { ...pricingEnv, ENFORCE_INR_BUDGET: "true" }
     );
     expect(blockedRes.status).toBe(429);
+  });
+
+  it("enforces FORCE RLS, exact cosine similarity, TTL expiry, stats, and M3 budget skip on semantic cache via tomato_app", async () => {
+    const repo = createPostgresTeamRepository(appDatabaseUrl!);
+    const cacheRepo = createPostgresSemanticCacheRepository(appDatabaseUrl!);
+
+    const teamA = await repo.provisionTeam({ name: "pg-cache-a", defaultProvider: "groq", tokenBudget: 5000 });
+    const teamB = await repo.provisionTeam({ name: "pg-cache-b", defaultProvider: "groq", tokenBudget: 5000 });
+    createdTeamIds.push(teamA.teamId, teamB.teamId);
+
+    const vecAtCosine = (cosSim: number): number[] => {
+      const vec = new Array<number>(384).fill(0);
+      vec[0] = cosSim;
+      vec[1] = Math.sqrt(Math.max(0, 1 - cosSim * cosSim));
+      return vec;
+    };
+
+    const vecMap = new Map<string, number[]>([
+      ["What is Tomato AI?", vecAtCosine(1.0)],
+      ["Explain Tomato AI briefly", vecAtCosine(0.95)],
+      ["Unrelated billing question", vecAtCosine(0.2)]
+    ]);
+
+    let chatCalls = 0;
+    const app = createApp({
+      clock: () => nowMs,
+      fetchImpl: async (input, init) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        if (String(input).includes("/ai/v1/embeddings")) {
+          const vec = vecMap.get(String(body.input)) ?? vecAtCosine(0.0);
+          return new Response(
+            JSON.stringify({
+              object: "list",
+              model: "@cf/baai/bge-small-en-v1.5",
+              data: [{ object: "embedding", index: 0, embedding: vec }],
+              usage: { prompt_tokens: 3, total_tokens: 3 }
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+        chatCalls += 1;
+        return new Response(
+          JSON.stringify({
+            id: `chatcmpl-pg-cache-${chatCalls}`,
+            object: "chat.completion",
+            created: 1_766_760_000,
+            model: String(body.model),
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content: "Cached gateway explanation." },
+                finish_reason: "stop"
+              }
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+    });
+
+    let nowMs = 1_766_760_000_000;
+    const env = {
+      ENVIRONMENT: "test",
+      SERVICE_VERSION: "0.1.0",
+      DATABASE_URL: appDatabaseUrl!,
+      GROQ_API_KEY: "gsk_mock_pg_cache_1234",
+      CLOUDFLARE_ACCOUNT_ID: "acct-pg-cache",
+      CLOUDFLARE_API_TOKEN: "cf_mock_pg_cache_1234",
+      SEMANTIC_CACHE_ENABLED: "true",
+      SEMANTIC_CACHE_SIMILARITY_THRESHOLD: "0.92",
+      SEMANTIC_CACHE_TTL_SECONDS: "60"
+    };
+
+    // 1. Team A initial request -> MISS -> writes 384-d entry
+    const res1 = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${teamA.apiKey}` },
+        body: JSON.stringify({ model: "groq/openai/gpt-oss-20b", messages: [{ role: "user", content: "What is Tomato AI?" }] })
+      },
+      env
+    );
+    expect(res1.status).toBe(200);
+    expect(res1.headers.get("x-tomato-cache")).toBe("MISS");
+    expect(chatCalls).toBe(1);
+
+    // 2. Team A semantically similar (non-identical 384-d, cos=0.95 >= 0.92) -> HIT, no M3 budget charge
+    nowMs += 2_000;
+    const res2 = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${teamA.apiKey}` },
+        body: JSON.stringify({ model: "groq/openai/gpt-oss-20b", messages: [{ role: "user", content: "Explain Tomato AI briefly" }] })
+      },
+      env
+    );
+    expect(res2.status).toBe(200);
+    expect(res2.headers.get("x-tomato-cache")).toBe("HIT");
+    const json2 = ChatCompletionResponseSchema.parse(await res2.json());
+    expect(json2.id).toMatch(/^chatcmpl_cache_/);
+    expect(json2.usage).toBeUndefined();
+    expect(chatCalls).toBe(1);
+
+    const periodA = await repo.getUsagePeriod(teamA.teamId, getUtcMonthPeriodStart(nowMs));
+    expect(periodA?.tokensUsed).toBe(15);
+    expect(periodA?.tokensReserved).toBe(0);
+
+    // 3. Team A below threshold (cos=0.2) -> MISS
+    nowMs += 1_000;
+    const resLow = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${teamA.apiKey}` },
+        body: JSON.stringify({ model: "groq/openai/gpt-oss-20b", messages: [{ role: "user", content: "Unrelated billing question" }] })
+      },
+      env
+    );
+    expect(resLow.headers.get("x-tomato-cache")).toBe("MISS");
+    expect(chatCalls).toBe(2);
+
+    // 4. Team B identical vector -> MISS (cannot read Team A cache entry)
+    const resB = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${teamB.apiKey}` },
+        body: JSON.stringify({ model: "groq/openai/gpt-oss-20b", messages: [{ role: "user", content: "What is Tomato AI?" }] })
+      },
+      env
+    );
+    expect(resB.headers.get("x-tomato-cache")).toBe("MISS");
+    expect(chatCalls).toBe(3);
+
+    // 5. Verify raw PG RLS & pooled connection reset on semantic_cache_entries and semantic_cache_stats
+    const pool = new pg.Pool({ connectionString: appDatabaseUrl, max: 1 });
+    const client = await pool.connect();
+    try {
+      await withTenantTransaction(client, teamA.teamId, async (tx) => {
+        const rows = await tx.query<{ team_id: string; hit_count: number; last_hit_at: Date | null }>(
+          "SELECT team_id, hit_count, last_hit_at FROM semantic_cache_entries"
+        );
+        expect(rows.rows.length).toBe(2);
+        expect(rows.rows.every((r) => r.team_id === teamA.teamId)).toBe(true);
+        expect(rows.rows.some((r) => r.hit_count === 1 && r.last_hit_at !== null)).toBe(true);
+
+        const statsRows = await tx.query<{ team_id: string }>("SELECT team_id FROM semantic_cache_stats");
+        expect(statsRows.rows.map((r) => r.team_id)).toEqual([teamA.teamId]);
+
+        await expect(
+          tx.query(
+            `INSERT INTO semantic_cache_entries (
+               team_id, context_fingerprint, query_hash, embedding, cached_response, provider, model, expires_at
+             ) VALUES ($1, $2, $3, $4::vector, '{}'::jsonb, 'groq', 'openai/gpt-oss-20b', NOW() + interval '5 minutes')`,
+            [
+              teamB.teamId,
+              await hashApiKey("spoof-ctx"),
+              await hashApiKey("spoof-q"),
+              `[${vecAtCosine(1.0).join(",")}]`
+            ]
+          )
+        ).rejects.toMatchObject({ code: "42501" });
+      });
+
+      // After COMMIT on pooled connection, context is cleared
+      expect((await client.query("SELECT id FROM semantic_cache_entries")).rowCount).toBe(0);
+      expect((await client.query("SELECT team_id FROM semantic_cache_stats")).rowCount).toBe(0);
+    } finally {
+      client.release();
+      await pool.end();
+    }
+
+    // 6. Verify TTL expiry via direct repository lookup
+    const expCtx = await hashApiKey("exp-ctx");
+    const expQ = await hashApiKey("exp-q");
+    await cacheRepo.store({
+      teamId: teamA.teamId,
+      contextFingerprint: expCtx,
+      queryHash: expQ,
+      embedding: vecAtCosine(1.0),
+      cachedResponse: {
+        object: "chat.completion",
+        model: "openai/gpt-oss-20b",
+        choices: [{ index: 0, message: { role: "assistant", content: "temp" }, finish_reason: "stop" }]
+      },
+      provider: "groq",
+      model: "openai/gpt-oss-20b",
+      ttlSeconds: 1,
+      nowMs
+    });
+    const beforeExp = await cacheRepo.lookup({
+      teamId: teamA.teamId,
+      contextFingerprint: expCtx,
+      embedding: vecAtCosine(1.0),
+      similarityThreshold: 0.92,
+      nowMs: nowMs + 500
+    });
+    expect(beforeExp.hit).toBe(true);
+    const afterExp = await cacheRepo.lookup({
+      teamId: teamA.teamId,
+      contextFingerprint: expCtx,
+      embedding: vecAtCosine(1.0),
+      similarityThreshold: 0.92,
+      nowMs: nowMs + 2_000
+    });
+    expect(afterExp.hit).toBe(false);
+
+    // 7. Team-scoped GET /api/cache/stats
+    const statsResA = await app.request(
+      "/api/cache/stats",
+      { headers: { authorization: `Bearer ${teamA.apiKey}` } },
+      env
+    );
+    expect(statsResA.status).toBe(200);
+    const statsA = SemanticCacheStatsSchema.parse(await statsResA.json());
+    expect(statsA.team_id).toBe(teamA.teamId);
+    expect(statsA.hits).toBe(1);
+    expect(statsA.misses).toBe(2);
+    expect(statsA.writes).toBe(2);
+    expect(statsA.hit_rate).toBeCloseTo(1 / 3, 6);
+
+    const statsResB = await app.request(
+      "/api/cache/stats",
+      { headers: { authorization: `Bearer ${teamB.apiKey}` } },
+      env
+    );
+    const statsB = SemanticCacheStatsSchema.parse(await statsResB.json());
+    expect(statsB.team_id).toBe(teamB.teamId);
+    expect(statsB.hits).toBe(0);
+    expect(statsB.misses).toBe(1);
+    expect(statsB.writes).toBe(1);
+    expect(statsB.hit_rate).toBe(0);
   });
 });

@@ -115,3 +115,14 @@ export function createOpenAiError(
     }
   };
 }
+
+export const SemanticCacheStatsSchema = z.object({
+  team_id: z.string().min(1),
+  hits: z.number().int().nonnegative(),
+  misses: z.number().int().nonnegative(),
+  writes: z.number().int().nonnegative(),
+  bypasses: z.number().int().nonnegative(),
+  embedding_errors: z.number().int().nonnegative(),
+  hit_rate: z.number().finite().min(0).max(1)
+});
+export type SemanticCacheStats = z.infer<typeof SemanticCacheStatsSchema>;

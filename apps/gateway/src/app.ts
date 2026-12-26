@@ -7,6 +7,7 @@ import {
   EvalTeamRequestSchema,
   EvalTeamResponseSchema,
   HealthResponseSchema,
+  SemanticCacheStatsSchema,
   SUPPORTED_PROVIDER_IDS,
   createOpenAiError,
   type HealthResponse,
@@ -14,15 +15,19 @@ import {
   type TenantContext
 } from "@tomato-ai/contracts";
 import {
+  createPostgresSemanticCacheRepository,
   createPostgresTeamRepository,
   extractBearerToken,
   hashApiKey,
   isValidApiKeyFormat,
+  type SemanticCacheRepository,
   type TeamRepository
 } from "@tomato-ai/db";
 import {
   CHAOS_HEADER_NAME,
+  CLOUDFLARE_BGE_SMALL_DIMENSIONS,
   CLOUDFLARE_DEFAULT_CHAT_MODEL,
+  CLOUDFLARE_DEFAULT_EMBEDDING_MODEL,
   DEFAULT_RETRY_POLICY,
   GROQ_DEFAULT_MODEL,
   ProviderAdapterError,
@@ -35,6 +40,7 @@ import {
   estimateRequestTokens,
   executeChatWithResilience,
   executeStreamWithResilience,
+  isEmbeddingProviderAdapter,
   parseChaosHeader,
   parseCostProfilesJson,
   parseUsdToInrRate,
@@ -54,6 +60,12 @@ import {
   type GatewayHonoEnv
 } from "./env";
 import { REQUEST_ID_HEADER, requestIdMiddleware } from "./middleware/request-id";
+import {
+  buildCacheKeys,
+  evaluateCacheEligibility,
+  isCacheableCompletionResponse,
+  parseSemanticCacheConfig
+} from "./cache";
 import { buildCandidatePlan } from "./routing";
 
 export const DEFAULT_SERVICE_VERSION = "0.1.0";
@@ -79,11 +91,11 @@ export const IMPLEMENTED_CAPABILITIES = [
   "chaos-failure-injection",
   "per-key-rpm-rate-limiting",
   "team-token-budget-reservations",
-  "inr-budget-accounting"
+  "inr-budget-accounting",
+  "semantic-cache-pgvector"
 ] as const;
 
 export const NOT_IMPLEMENTED_CAPABILITIES = [
-  "semantic-cache-pgvector",
   "pii-redaction-and-guardrails",
   "prompt-registry-and-evaluations",
   "tracing-dashboard-and-spend",
@@ -96,6 +108,7 @@ export interface CreateAppOptions {
   registry?: ProviderRegistry;
   fetchImpl?: typeof fetch;
   teamRepository?: TeamRepository;
+  semanticCacheRepository?: SemanticCacheRepository;
   circuitBreaker?: ProviderCircuitBreaker;
   latencyTracker?: ProviderLatencyTracker;
   routingConfig?: RoutingEngineConfig;
@@ -203,6 +216,121 @@ export function createApp(options: CreateAppOptions = {}) {
     return createPostgresTeamRepository(connectionString);
   };
 
+  const getSemanticCacheRepository = (
+    env: GatewayBindings
+  ): SemanticCacheRepository | null => {
+    if (options.semanticCacheRepository) {
+      return options.semanticCacheRepository;
+    }
+    const connectionString = resolveDatabaseConnectionString(env);
+    if (!connectionString) {
+      return null;
+    }
+    return createPostgresSemanticCacheRepository(connectionString);
+  };
+
+  type AuthenticatedResult = Exclude<
+    Awaited<ReturnType<TeamRepository["authenticateApiKeyHash"]>>,
+    { status: "invalid" } | { status: "revoked" }
+  >;
+
+  const authenticateRequest = async (
+    authHeader: string | undefined,
+    env: GatewayBindings
+  ): Promise<
+    | { ok: true; repo: TeamRepository; auth: AuthenticatedResult }
+    | { ok: false; status: ContentfulStatusCode; body: ReturnType<typeof createOpenAiError> }
+  > => {
+    const bearer = extractBearerToken(authHeader);
+    if (bearer.status === "missing") {
+      return {
+        ok: false,
+        status: 401,
+        body: createOpenAiError(
+          "Missing Authorization Bearer API key.",
+          "authentication_error",
+          "missing_api_key"
+        )
+      };
+    }
+    if (bearer.status === "malformed") {
+      return {
+        ok: false,
+        status: 401,
+        body: createOpenAiError(
+          "Malformed Authorization header. Expected: Bearer tmt_<secret>.",
+          "authentication_error",
+          "malformed_api_key"
+        )
+      };
+    }
+    if (!isValidApiKeyFormat(bearer.token)) {
+      return {
+        ok: false,
+        status: 401,
+        body: createOpenAiError(
+          "Invalid API key format.",
+          "authentication_error",
+          "invalid_api_key"
+        )
+      };
+    }
+
+    const repo = getTeamRepository(env);
+    if (!repo) {
+      return {
+        ok: false,
+        status: 503,
+        body: createOpenAiError(
+          "Database is not configured for API-key authentication.",
+          "api_error",
+          "database_not_configured"
+        )
+      };
+    }
+
+    let authResult;
+    try {
+      const keyHash = await hashApiKey(bearer.token);
+      authResult = await repo.authenticateApiKeyHash(keyHash);
+    } catch {
+      return {
+        ok: false,
+        status: 500,
+        body: createOpenAiError(
+          "Authentication service failed.",
+          "api_error",
+          "authentication_backend_error"
+        )
+      };
+    }
+
+    if (authResult.status === "revoked") {
+      return {
+        ok: false,
+        status: 401,
+        body: createOpenAiError(
+          "API key has been revoked.",
+          "authentication_error",
+          "revoked_api_key"
+        )
+      };
+    }
+    if (authResult.status !== "authenticated") {
+      return {
+        ok: false,
+        status: 401,
+        body: createOpenAiError(
+          "Invalid API key.",
+          "authentication_error",
+          "invalid_api_key"
+        )
+      };
+    }
+
+    return { ok: true, repo, auth: authResult };
+  };
+
   app.use("*", requestIdMiddleware);
 
   app.get("/", (c) => {
@@ -213,7 +341,7 @@ export function createApp(options: CreateAppOptions = {}) {
     return c.json({
       service: "tomato-ai-gateway",
       version,
-      status: "phase_04_budgets_usage_and_rate_limits",
+      status: "phase_05_semantic_cache",
       databaseConfigured: Boolean(
         options.teamRepository || resolveDatabaseConnectionString(env)
       ),
@@ -221,7 +349,7 @@ export function createApp(options: CreateAppOptions = {}) {
         id: adapter.id,
         capabilities: adapter.capabilities,
         chatImplemented: true,
-        embeddingsImplemented: false,
+        embeddingsImplemented: adapter.capabilities.embeddings,
         configured:
           adapter.id === "groq"
             ? Boolean(env.GROQ_API_KEY)
@@ -231,7 +359,8 @@ export function createApp(options: CreateAppOptions = {}) {
       endpoints: {
         health: "GET /health (public)",
         chatCompletions:
-          "POST /v1/chat/completions (auth, M2 routing/resilience, M3 RPM/token/INR enforcement)",
+          "POST /v1/chat/completions (auth, M2 routing/resilience, M3 RPM/token/INR enforcement, M4 semantic cache)",
+        cacheStats: "GET /api/cache/stats (auth, team-scoped)",
         models: "GET /v1/models (501 not implemented)",
         embeddings: "POST /v1/embeddings (501 not implemented)",
         evalProviders: "GET /api/eval/providers (requires ENABLE_EVAL_ENDPOINTS=true)",
@@ -359,6 +488,40 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
+  app.get("/api/cache/stats", async (c) => {
+    const env = c.env ?? {};
+    const authOutcome = await authenticateRequest(c.req.header("authorization"), env);
+    if (!authOutcome.ok) {
+      return c.json(authOutcome.body, authOutcome.status);
+    }
+
+    const cacheRepo = getSemanticCacheRepository(env);
+    if (!cacheRepo) {
+      return c.json(
+        createOpenAiError(
+          "Database is not configured for semantic cache statistics.",
+          "api_error",
+          "database_not_configured"
+        ),
+        503
+      );
+    }
+
+    try {
+      const stats = await cacheRepo.getStats(authOutcome.auth.teamId);
+      return c.json(SemanticCacheStatsSchema.parse(stats), 200);
+    } catch {
+      return c.json(
+        createOpenAiError(
+          "Semantic cache statistics backend failed.",
+          "api_error",
+          "cache_stats_backend_error"
+        ),
+        500
+      );
+    }
+  });
+
   app.get("/v1/models", (c) => {
     return c.json(
       createOpenAiError(
@@ -375,85 +538,12 @@ export function createApp(options: CreateAppOptions = {}) {
     const requestId = c.get("requestId");
     const nowMs = clock();
 
-    const bearer = extractBearerToken(c.req.header("authorization"));
-    if (bearer.status === "missing") {
-      return c.json(
-        createOpenAiError(
-          "Missing Authorization Bearer API key.",
-          "authentication_error",
-          "missing_api_key"
-        ),
-        401
-      );
+    const authOutcome = await authenticateRequest(c.req.header("authorization"), env);
+    if (!authOutcome.ok) {
+      return c.json(authOutcome.body, authOutcome.status);
     }
-    if (bearer.status === "malformed") {
-      return c.json(
-        createOpenAiError(
-          "Malformed Authorization header. Expected: Bearer tmt_<secret>.",
-          "authentication_error",
-          "malformed_api_key"
-        ),
-        401
-      );
-    }
-    if (!isValidApiKeyFormat(bearer.token)) {
-      return c.json(
-        createOpenAiError(
-          "Invalid API key format.",
-          "authentication_error",
-          "invalid_api_key"
-        ),
-        401
-      );
-    }
-
-    const repo = getTeamRepository(env);
-    if (!repo) {
-      return c.json(
-        createOpenAiError(
-          "Database is not configured for API-key authentication.",
-          "api_error",
-          "database_not_configured"
-        ),
-        503
-      );
-    }
-
-    let authResult;
-    try {
-      const keyHash = await hashApiKey(bearer.token);
-      authResult = await repo.authenticateApiKeyHash(keyHash);
-    } catch {
-      return c.json(
-        createOpenAiError(
-          "Authentication service failed.",
-          "api_error",
-          "authentication_backend_error"
-        ),
-        500
-      );
-    }
-
-    if (authResult.status === "revoked") {
-      return c.json(
-        createOpenAiError(
-          "API key has been revoked.",
-          "authentication_error",
-          "revoked_api_key"
-        ),
-        401
-      );
-    }
-    if (authResult.status !== "authenticated") {
-      return c.json(
-        createOpenAiError(
-          "Invalid API key.",
-          "authentication_error",
-          "invalid_api_key"
-        ),
-        401
-      );
-    }
+    const repo = authOutcome.repo;
+    const authResult = authOutcome.auth;
 
     const chaosDirective = parseChaosHeader(c.req.header(CHAOS_HEADER_NAME));
     if ("invalidReason" in chaosDirective) {
@@ -584,6 +674,19 @@ export function createApp(options: CreateAppOptions = {}) {
       );
     }
 
+    const parsedCacheConfig = parseSemanticCacheConfig(env);
+    if ("error" in parsedCacheConfig) {
+      return c.json(
+        createOpenAiError(
+          parsedCacheConfig.error,
+          "provider_error",
+          "invalid_cache_config"
+        ),
+        503
+      );
+    }
+    const cacheConfig = parsedCacheConfig.config;
+
     let rpm;
     try {
       rpm = await repo.consumeApiKeyRpm(
@@ -622,6 +725,119 @@ export function createApp(options: CreateAppOptions = {}) {
         ),
         429
       );
+    }
+
+    const registry = getRegistry(env);
+    const cacheRepo = getSemanticCacheRepository(env);
+    let cacheStatus: "HIT" | "MISS" | "BYPASS" = "BYPASS";
+    let cacheKeys: { contextFingerprint: string; queryHash: string } | null = null;
+    let queryEmbedding: readonly number[] | null = null;
+
+    if (cacheConfig.enabled && cacheRepo) {
+      if (chaosDirective.active) {
+        cacheStatus = "BYPASS";
+        await cacheRepo.recordStat(authResult.teamId, "bypasses").catch(() => {
+          // Best-effort cache stats must not break normal routing.
+        });
+      } else {
+        const eligibility = evaluateCacheEligibility(parsed.data);
+        if (!eligibility.eligible) {
+          cacheStatus = "BYPASS";
+          await cacheRepo.recordStat(authResult.teamId, "bypasses").catch(() => {
+            // Best-effort cache stats must not break normal routing.
+          });
+        } else {
+          const cfAdapter = registry.get("cloudflare-workers-ai");
+          let embedding: readonly number[] | null = null;
+          if (!cfAdapter || !isEmbeddingProviderAdapter(cfAdapter)) {
+            await cacheRepo
+              .recordStat(authResult.teamId, "embedding_errors")
+              .catch(() => {});
+          } else {
+            try {
+              const embResult = await cfAdapter.createEmbedding(
+                {
+                  model: CLOUDFLARE_DEFAULT_EMBEDDING_MODEL,
+                  input: eligibility.userPrompt,
+                  encoding_format: "float"
+                },
+                {
+                  tenant,
+                  signal: c.req.raw.signal,
+                  timeoutMs: resolveTimeoutMs(env.PROVIDER_TIMEOUT_MS)
+                }
+              );
+              const candidateVec = embResult.data.data[0]?.embedding;
+              if (
+                Array.isArray(candidateVec) &&
+                candidateVec.length === CLOUDFLARE_BGE_SMALL_DIMENSIONS
+              ) {
+                embedding = candidateVec;
+              } else {
+                await cacheRepo
+                  .recordStat(authResult.teamId, "embedding_errors")
+                  .catch(() => {});
+              }
+            } catch {
+              await cacheRepo
+                .recordStat(authResult.teamId, "embedding_errors")
+                .catch(() => {});
+            }
+          }
+
+          if (embedding) {
+            try {
+              const computedKeys = await buildCacheKeys({
+                request: parsed.data,
+                plan,
+                systemPrompt: eligibility.systemPrompt,
+                userPrompt: eligibility.userPrompt
+              });
+              const lookupResult = await cacheRepo.lookup({
+                teamId: authResult.teamId,
+                contextFingerprint: computedKeys.contextFingerprint,
+                embedding,
+                similarityThreshold: cacheConfig.similarityThreshold,
+                nowMs
+              });
+
+              if (lookupResult.hit) {
+                await cacheRepo.recordStat(authResult.teamId, "hits").catch(() => {});
+                c.header("x-tomato-cache", "HIT");
+                c.header("x-tomato-provider", lookupResult.provider);
+                c.header("x-tomato-model", lookupResult.model);
+                c.header("x-tomato-routing-mode", plan.mode);
+                c.header("x-tomato-fallback-count", "0");
+                c.header("x-tomato-retry-count", "0");
+                if (plan.routingPolicy) {
+                  c.header("x-tomato-routing-policy", plan.routingPolicy);
+                }
+                // Fresh completion ID and timestamp; omit usage so historical counts are never fabricated.
+                return c.json(
+                  {
+                    id: `chatcmpl_cache_${crypto.randomUUID()}`,
+                    object: "chat.completion" as const,
+                    created: Math.floor(nowMs / 1000),
+                    model: lookupResult.model,
+                    choices: lookupResult.cachedResponse.choices
+                  },
+                  200
+                );
+              }
+
+              cacheStatus = "MISS";
+              cacheKeys = computedKeys;
+              queryEmbedding = embedding;
+              await cacheRepo.recordStat(authResult.teamId, "misses").catch(() => {});
+            } catch {
+              // Fail open: cache backend error must not block normal gateway execution.
+              cacheStatus = "BYPASS";
+              cacheKeys = null;
+              queryEmbedding = null;
+            }
+          }
+        }
+      }
     }
 
     const estimatedTokens = estimateRequestTokens(parsed.data);
@@ -686,7 +902,6 @@ export function createApp(options: CreateAppOptions = {}) {
     }
 
     const ledgerId = reservation.ledgerId;
-    const registry = getRegistry(env);
     const retryPolicy: Partial<RetryPolicyConfig> = {
       ...DEFAULT_RETRY_POLICY,
       maxAttempts: resolveBoundedInt(
@@ -800,6 +1015,7 @@ export function createApp(options: CreateAppOptions = {}) {
           "cache-control": "no-cache, no-transform",
           [REQUEST_ID_HEADER]: requestId,
           ...rateLimitHeaders,
+          "x-tomato-cache": cacheStatus,
           "x-tomato-provider": diagnostics.provider,
           "x-tomato-model": diagnostics.model,
           "x-tomato-routing-mode": plan.mode,
@@ -855,6 +1071,36 @@ export function createApp(options: CreateAppOptions = {}) {
         // Never convert a completed upstream response into a 500 on settlement error.
       }
 
+      if (
+        cacheStatus === "MISS" &&
+        cacheRepo &&
+        cacheKeys &&
+        queryEmbedding &&
+        isCacheableCompletionResponse(result.data, result.meta.reasoningOnly)
+      ) {
+        try {
+          await cacheRepo.store({
+            teamId: authResult.teamId,
+            contextFingerprint: cacheKeys.contextFingerprint,
+            queryHash: cacheKeys.queryHash,
+            embedding: queryEmbedding,
+            cachedResponse: {
+              object: "chat.completion",
+              model: actualModel,
+              choices: result.data.choices
+            },
+            provider: diagnostics.provider,
+            model: actualModel,
+            ttlSeconds: cacheConfig.ttlSeconds,
+            nowMs
+          });
+          await cacheRepo.recordStat(authResult.teamId, "writes").catch(() => {});
+        } catch {
+          // Never convert a completed upstream response into an error on cache write failure.
+        }
+      }
+
+      c.header("x-tomato-cache", cacheStatus);
       c.header("x-tomato-provider", diagnostics.provider);
       c.header("x-tomato-model", diagnostics.model);
       c.header("x-tomato-routing-mode", plan.mode);
@@ -886,6 +1132,7 @@ export function createApp(options: CreateAppOptions = {}) {
         if (err.retryAfterSeconds !== undefined) {
           c.header("retry-after", String(err.retryAfterSeconds));
         }
+        c.header("x-tomato-cache", cacheStatus);
         c.header("x-tomato-provider", err.provider);
         c.header("x-tomato-routing-mode", plan.mode);
         if (plan.routingPolicy) {
