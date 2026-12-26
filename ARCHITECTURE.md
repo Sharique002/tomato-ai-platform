@@ -14,7 +14,7 @@
 | **M1** | Gateway, provider integration, streaming, tools and team API keys | Locally verified (Neon/Hyperdrive pending) |
 | **M2** | Routing, fallback, retries, circuit breakers and chaos | Implemented & mock-tested |
 | **M3** | Team budgets, token limits and RPM limits | Implemented & verified (mock + real local PG16 RLS/concurrency) |
-| **M4** | Tenant-isolated semantic cache | Implemented & locally verified (PG16 `pgvector` RLS + mocked embeddings) |
+| **M4** | Tenant-isolated semantic cache | Complete locally & CI green (`38d0a58`, run `51957353698`; PG16 `pgvector` RLS + mocked embeddings) |
 | **M5** | PII redaction, blocked topics and JSON Schema guardrails | Not started |
 | **M6** | Prompt registry, datasets, evaluations and promotion | Not started |
 | **M7** | Tracing, metrics, dashboard and spend visibility | Not started |

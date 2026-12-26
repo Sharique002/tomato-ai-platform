@@ -4,19 +4,20 @@
 **Budget:** ₹0 local development only
 
 ## M1 — Gateway, Provider Integration, Streaming, Tools & Team API Keys
-**Status: LOCALLY VERIFIED** *(public Neon Free + Cloudflare Hyperdrive deployment pending)*
+**Status: LOCALLY VERIFIED & CI GREEN** *(run `51949758117` on `7e4bb5a`; public Neon Free + Cloudflare Hyperdrive deployment pending)*
 - 35 unit/contract tests, 2 real PG16 RLS tests, 2 live provider tests (`npm run test:live`: Groq `openai/gpt-oss-20b` + Cloudflare `@cf/zai-org/glm-4.7-flash` normal/SSE/tools).
 
 ## M2 — Routing, Fallback, Retries, Circuit Breakers & Chaos
-**Status: IMPLEMENTED & MOCK-TESTED** *(Phase 03, CI green)*
+**Status: IMPLEMENTED & MOCK-TESTED, CI GREEN** *(Phase 03, run `51953399352` on `843611a`)*
 - All 4 policies (`cheapest`, `fastest`, `best_quality`, `balanced`), explicit model preservation, retries/backoff/`Retry-After`, isolate-local circuit breaker, `X-Tomato-Chaos` both directions, SSE pre-first-event fallback vs mid-stream isolation.
 
 ## M3 — Team Budgets, Token Limits & RPM Limits
-**Status: IMPLEMENTED & LOCALLY VERIFIED** *(Phase 04 + 04.1, mocked providers + real local PG16 RLS/concurrency)*
+**Status: IMPLEMENTED, LOCALLY VERIFIED & CI GREEN** *(Phase 04 run `51954620745` on `b2b744f`; Phase 04.1 run `51955641700` on `b4ee5c2`; mocked providers + real local PG16 RLS/concurrency)*
 - Migrations `0002_budgets_usage_and_rate_limits.sql` and `0003_estimated_usage_accounting.sql` applied and idempotency verified.
 - Per-key fixed-window UTC RPM limits, monthly UTC team token budgets with atomic reservation/reconciliation, strict `ENFORCE_INR_BUDGET` toggle, estimated-usage tracking for `completed_usage_unavailable` with `NULL` actuals, overage tracking, and pooled-connection RLS across 5 tables.
 
 ## M4 — Tenant-Isolated Semantic Cache
+**Status: COMPLETE (LOCALLY VERIFIED & CI GREEN)** *(commit `38d0a58417708f57650e37958dc300092550df73`, GitHub Actions run `51957353698` — `completed`/`success`; mocked embeddings in CI, live Cloudflare embedding call optional/manual)*
 
 | Requirement | Status | Evidence |
 |---|---|---|
