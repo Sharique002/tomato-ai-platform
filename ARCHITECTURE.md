@@ -17,8 +17,8 @@
 | **M4** | Tenant-isolated semantic cache | Complete locally & CI green (`38d0a58`, run `51957353698`) |
 | **M5 / M5.1** | PII redaction, blocked topics, nested-field hardening & JSON Schema guardrails | Complete & CI green (`1185cee`, `d5060c2`) |
 | **M6 / M6.1** | Prompt registry, datasets, evaluations, promotion & reliability hardening | Complete & CI green (`4f1ba10` / `51990003779`, `694a2e9` / `52010679562`) |
-| **M7 / M7.1** | Tracing, metrics, dashboard, spend visibility & ACL/cost-accuracy hardening | Complete (`ffe6882` / `52012837143`); M7.1 (`0007` grants + pricing coverage) locally verified |
-| **M8** | Refund-resolution reference agent | Not started |
+| **M7 / M7.1** | Tracing, metrics, dashboard, spend visibility & ACL/cost-accuracy hardening | Complete & CI green (`ffe6882`, `8a0ade2`, `e6c96b2`) |
+| **M8** | Refund-resolution reference agent (`apps/refund-agent`) | Implemented & locally verified (23/23 offline eval + gateway E2E) |
 
 ## M7 Observability, Tracing, Metrics & Spend Visibility (`0006_observability_tracing.sql`)
 
@@ -47,7 +47,31 @@
 - **Dashboard (`GET /dashboard`):** Self-contained zero-dependency HTML/CSS/JS with strict CSP (`default-src 'none'; ...; connect-src 'self'`), `cache-control: no-store`, `x-content-type-options: nosniff`, and safe DOM rendering (`createElement` + `textContent` only). Explicitly displays `"Partial — some provider usage is unpriced"` and `"Unavailable — pricing configuration or usage data missing"` rather than rendering partial totals or fabricated zeroes. API keys stay strictly in JavaScript page memory via password input (never `localStorage`, `sessionStorage`, cookies, or URLs).
 - **Retention:** Explicit opt-in script `scripts/db-prune-traces.mjs` (`--days 30`, `--dry-run`, `--team-id`) prunes `request_traces` (cascading `trace_events`) without ever touching `usage_ledger` or `team_usage_periods`.
 
-## Preserved M1–M6.1 Notes
+## M8 Refund-Resolution Reference Agent (`apps/refund-agent`)
+
+```mermaid
+flowchart LR
+  User["Customer / Demo UI"] --> Agent["apps/refund-agent (Hono)"]
+  Agent --> Tools["Deterministic Tools (lookup_order, get_refund_policy, check_refund_eligibility, calculate_refund_amount)"]
+  Agent --> GW["Tomato AI Gateway (/v1/chat/completions, /api/observability/overview)"]
+  GW --> M5["M5/M5.1 PII Redaction, Blocked Topics, JSON Schema"]
+  GW --> M6["M6 Prompt Registry (Optional)"]
+  GW --> M2["M2 Routing, Fallback & Circuit Breaker"]
+  M2 --> Providers["Groq / Cloudflare Workers AI"]
+  GW --> M7["M7 Async Traces & Spend Visibility (PG16)"]
+  Agent --> Draft["Idempotent Simulated Draft (pending_human_approval)"]
+  Human["Human Reviewer"] --> Gate["approve_refund_draft / reject"]
+  Gate --> Draft
+```
+
+### Architectural & Security Decisions
+- **Zero direct provider coupling:** `apps/refund-agent` depends only on `@tomato-ai/contracts` and `hono` (zero `@tomato-ai/providers` or `@tomato-ai/db` imports). `TomatoGatewayClient` explicitly throws if configured with `api.groq.com` or `api.cloudflare.com`.
+- **Untrusted customer input:** Customer messages are delimited strictly inside JSON data — never concatenated as system instructions. Prompt-injection heuristics flag override attempts and escalate cleanly without creating a draft.
+- **Deterministic authority (no LLM override):** Exact integer-paise arithmetic, policy selection, eligibility, currency (`INR`), and `requires_human_approval` are always locked to deterministic tool outputs. Any LLM attempt to alter financial amounts, eligibility, or approval flags is blocked (`model_override_blocked = true`), and malformed JSON falls back safely to a deterministic explanation.
+- **Human approval separation:** `create_refund_draft` is idempotent by `(teamScopeKey, idempotencyKey)` and always initializes status as `pending_human_approval` (`simulated: true`). Only explicit human endpoints (`/approve`, `/reject`) with a `reviewer` can finalize a draft; decided drafts cannot be re-decided (`409`).
+- **Tenant isolation & privacy:** Drafts and audit tickets are namespaced by SHA-256 hash of the caller's Bearer token (raw keys and raw customer emails/PII are never stored in the agent audit log). Gateway authentication (`401`), blocked topics (`403`), and RPM/budget limits (`429`) fail closed before draft creation.
+
+## Preserved M1–M7.1 Notes
 - M6/M6.1: `MAX_EVAL_CASES_PER_DATASET = 50` enforced transactionally under `FOR UPDATE`; evaluation runs transition to `failed` with `completed_at` on unrecoverable errors while preserving partial results; `prompt_versions` immutability enforced by both minimal grants (`42501`) and trigger `trg_prompt_versions_immutable` (`55000`).
 - M5.1 nested-field PII redaction, blocked-topic scanning, and static regex safety (`safe-regex2` + `redos-detector`, `maxSteps: 2500`, `timeout: 200ms`) remain unchanged.
 - M4 semantic cache continues bypassing PII-bearing and `response_format` requests.

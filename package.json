@@ -23,7 +23,8 @@
     "db:migrate": "node scripts/db-migrate.mjs",
     "db:provision-app-role": "node scripts/db-provision-app-role.mjs",
     "check:gateway-bundle": "npm --workspace=@tomato-ai/gateway run dry-run",
-    "db:prune-traces": "node scripts/db-prune-traces.mjs"
+    "db:prune-traces": "node scripts/db-prune-traces.mjs",
+    "demo:refund-agent": "node scripts/run-refund-demo.mjs"
   },
   "devDependencies": {
     "typescript": "^7.1.2",

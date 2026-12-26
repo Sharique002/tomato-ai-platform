@@ -1,0 +1,14 @@
+{
+  "name": "@tomato-ai/refund-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "M8 customer refund-resolution reference agent consuming the Tomato AI gateway over HTTP",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@tomato-ai/contracts": "*",
+    "hono": "^5.0.6"
+  }
+}

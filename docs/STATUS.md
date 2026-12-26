@@ -1,6 +1,6 @@
 # Tomato AI — Status & Milestone Acceptance Matrix
 
-**Last Updated:** 2026-12-27 (Phase 08.2 / M7.1 Model-Scope Test Closure)
+**Last Updated:** 2026-12-27 (Phase 09 / M8 Refund-Resolution Reference Agent)
 **Budget:** ₹0 local development only
 
 > **Verification scope note:** GitHub Actions CI (`ci.yml`) runs `npm run typecheck` and `npm run test` (unit/contract tests with mocked providers). Real PostgreSQL 16 + `pgvector` tests (`npm run test:pg`) and Wrangler dry-run checks (`npm run check:gateway-bundle`) run locally against `/home/shari/tomato-ai-lab`.
@@ -16,8 +16,25 @@
 ## M7 — Observability, Distributed Tracing, Dashboard & Spend Visibility
 **Status: COMPLETE & CI GREEN** *(`ffe6882` / run `52012837143`)*
 
+## M8 — Refund-Resolution Reference Agent (`apps/refund-agent`)
+**Status: IMPLEMENTED & LOCALLY VERIFIED** *(15/15 unit files, 95/95 tests; 23/23 offline eval scenarios = `100%`; 9/9 real PG16 `tomato_app` tests; Wrangler dry-run `1721.49 KiB / gzip: 301.41 KiB`; CI verified on push)*
+
+| Requirement | Status | Evidence |
+|---|---|---|
+| Standalone reference agent consuming Tomato AI gateway only (zero direct Groq/Cloudflare calls) | `TESTED` | `apps/refund-agent/src/gateway-client.ts` rejects direct provider URLs; `grep` check clean |
+| 6 deterministic tools (`lookup_order`, `get_refund_policy`, `check_refund_eligibility`, `calculate_refund_amount`, `create_refund_draft`, `approve_refund_draft`) | `TESTED` | `apps/refund-agent/tests/refund-agent.test.ts` (integer-paise math, idempotent drafts, separate human approval) |
+| Strict `RefundResolutionSchema` + untrusted-input isolation + prompt-injection & model-tampering defense | `TESTED` | Malformed JSON falls back safely; tampered `refund_amount: 999999` / `requires_human_approval: false` overridden & flagged |
+| Local demo UI (`GET /`) with strict CSP, memory-only key, safe DOM rendering | `TESTED` | `200`, CSP `default-src 'none'`, no `localStorage`, no `innerHTML` |
+| End-to-end integration (`apps/refund-agent` → Tomato AI Gateway) | `TESTED` | `m8.refund-agent-integration.test.ts` (M1 `401` rejection, M5 PII redaction + `json_schema`, M6 `prompt_name` v1, M7 async trace persisted without PII, observability proxy `200`, human reject `200`) |
+| 23-scenario deterministic offline evaluation dataset (`>= 20` required) | `TESTED` | `REFUND_EVAL_DATASET`: `23/23` passed (`100%` accuracy, ₹0 spent, zero live calls) |
+
+## M8 Known Limitations
+- Drafts and audit tickets inside `apps/refund-agent` use a tenant-scoped in-memory store for zero-cost demonstration (no persistent payment ledger or external payment gateway).
+- Prompt-injection detection uses deterministic local regex patterns as defense-in-depth alongside hard deterministic tool rules and human approval gates.
+- Automated tests and `npm run demo:refund-agent` use mocked upstream provider responses to stay within the ₹0 free-quota constraint.
+
 ## M7.1 — Security & Cost-Accuracy Hardening
-**Status: COMPLETE & CI GREEN** *(`8a0ade2` / run `52014146622`; Phase 08.2 model/admin test closure verified locally — 13/13 unit files, 90/90 tests; 9/9 real PG16 `tomato_app` tests; bundle `1718.51 KiB / gzip: 300.85 KiB`)*
+**Status: COMPLETE & CI GREEN** *(`8a0ade2` / run `52014146622`; Phase 08.2 `e6c96b2` / run `52016543044`)*
 
 | Requirement | Status | Evidence |
 |---|---|---|
@@ -41,13 +58,10 @@
 | Zero-dependency browser dashboard (`GET /dashboard`, strict CSP, memory-only key, safe DOM rendering) | `TESTED` | `m7.observability.test.ts` (200 HTML, CSP `default-src 'none'`, no `localStorage`, no `sessionStorage`, no `innerHTML`) |
 | Explicit trace retention pruning (`scripts/db-prune-traces.mjs`) | `LIVE_VERIFIED` (dry-run) | `--dry-run --days 30` returned `wouldDelete: 0`; never touches `usage_ledger` or `team_usage_periods` |
 
-## Known Limitations (M1–M7)
+## Prior Limitations (M1–M7.1)
 - `persistFailureCounter` is isolate-local in Cloudflare Workers (not globally aggregated).
 - Unauthenticated `401` requests have no trusted `team_id` and are not persisted in tenant-scoped `request_traces`.
 - Admin overview endpoint returns `{}` for `status_distribution` (detailed status distribution is returned on team overview).
 - Remote Neon deployment caveat: `app_admin_*` `SECURITY DEFINER` functions require an owner with `BYPASSRLS` (or separate `ADMIN_DATABASE_URL`) when `FORCE RLS` is enabled.
 - Trace retention pruning is manual/opt-in via `scripts/db-prune-traces.mjs` (no automatic cron configured).
 - Prior limitations unchanged: live Cloudflare embedding verification optional/manual, no scheduled semantic-cache TTL GC job, `POST /v1/embeddings` remains `501`, remote Neon Free + Hyperdrive deployment pending.
-
-## M8 — Not Started
-- **M8:** Refund-resolution reference agent

@@ -23,6 +23,33 @@
 | `npm run test:pg` | Real PostgreSQL 16 + `pgvector` RLS, concurrency & M5–M7 tests | Local only |
 | `npm run test:live` | Opt-in live provider tests (`RUN_LIVE_PROVIDER_TESTS=true` required) | Manual only |
 | `npm run check:gateway-bundle` | `wrangler deploy --dry-run` verification | Local only |
+| `npm run demo:refund-agent` | Run M8 offline deterministic refund-agent demo & 23-scenario eval | Local / CI |
+
+## M8 Refund-Resolution Reference Agent (`apps/refund-agent`)
+
+### Offline Local Demonstration (₹0 Spend, Zero Live Calls)
+```bash
+npm run demo:refund-agent
+```
+Runs the full M8 deterministic tool suite, human-approval gate tests, 23-scenario offline evaluation dataset (`100%` pass rate), and an end-to-end integration test (`Refund-Resolution Agent → Tomato AI Gateway`) verifying M1 auth, M5 PII redaction & `json_schema` validation, M6 active prompt resolution, and M7 async trace persistence.
+
+### Endpoints (`apps/refund-agent`)
+- `GET /` — Focused local HTML demo UI (CSP `default-src 'none'`, memory-only team API key, safe `textContent` DOM rendering)
+- `GET /health` — Agent health (`direct_provider_access: false`, `simulated_only: true`)
+- `GET /api/orders` — Deterministic fixture orders (`ORD-1001` through `ORD-1010`)
+- `POST /api/refunds/resolve` — Runs the 10-step workflow through Tomato AI gateway (`Authorization: Bearer tmt_...`)
+- `GET /api/refunds/tickets` / `GET /api/refunds/drafts` — Team-scoped audit tickets and simulated drafts
+- `POST /api/refunds/drafts/:draft_id/approve` / `reject` — Explicit human-only decision gate (`{ "reviewer": "...", "note": "..." }`)
+- `GET /api/observability/summary` — Proxies team-scoped `GET /api/observability/overview` on Tomato AI gateway
+
+### Example Refund Workflow Request
+```bash
+curl -X POST http://127.0.0.1:8788/api/refunds/resolve \
+  -H "Authorization: Bearer tmt_example_fake_key" \
+  -H "Content-Type: application/json" \
+  -d '{"order_id":"ORD-1002","customer_message":"Ceramic mug arrived cracked.","evidence_provided":true}'
+```
+Returns deterministic `resolution` (`refund_recommended`, `INR 850`, `POL-REFUND-DMG-14`, `requires_human_approval: true`), itemized `calculation`, simulated `draft` (`pending_human_approval`), and `gateway_audit` headers (`x-request-id`, `x-tomato-provider`, `x-tomato-model`, `x-tomato-schema-validated`).
 
 ## M7 Observability, Admin API & Dashboard
 
