@@ -294,11 +294,25 @@ export interface ExecutionContextLike {
   waitUntil(promise: Promise<unknown>): void;
 }
 
+const VERCEL_REQUEST_CONTEXT_SYMBOL = Symbol.for("@vercel/request-context");
+
+function getVercelWaitUntil(): ((promise: Promise<unknown>) => void) | null {
+  const holder = (
+    globalThis as Record<
+      symbol,
+      { get?: () => { waitUntil?: (promise: Promise<unknown>) => void } | undefined } | undefined
+    >
+  )[VERCEL_REQUEST_CONTEXT_SYMBOL];
+  const fn = holder?.get?.()?.waitUntil;
+  return typeof fn === "function" ? fn : null;
+}
+
 /**
  * Schedules trace persistence asynchronously and fails open:
  * - Never blocks JSON responses.
  * - Never produces unhandled promise rejections.
- * - Uses injected `traceScheduler` (for deterministic tests) or Workers `waitUntil`.
+ * - Uses injected `traceScheduler` (tests), Cloudflare Workers `executionCtx.waitUntil`,
+ *   or Vercel Fluid Compute `Symbol.for("@vercel/request-context")` `waitUntil`.
  */
 export function scheduleTracePersist(params: {
   getExecutionCtx: () => ExecutionContextLike | null;
@@ -327,6 +341,16 @@ export function scheduleTracePersist(params: {
       return;
     } catch {
       // Fallback below if runtime rejects waitUntil.
+    }
+  }
+
+  const vercelWaitUntil = getVercelWaitUntil();
+  if (vercelWaitUntil) {
+    try {
+      vercelWaitUntil(task);
+      return;
+    } catch {
+      // Fallback below if Vercel request context rejects waitUntil.
     }
   }
   void task;

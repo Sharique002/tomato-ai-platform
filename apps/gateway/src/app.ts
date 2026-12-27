@@ -1764,6 +1764,7 @@ export function createApp(options: CreateAppOptions = {}) {
         const headers: Record<string, string> = {
           "content-type": "text/event-stream; charset=utf-8",
           "cache-control": "no-cache, no-transform",
+          "x-accel-buffering": "no",
           [REQUEST_ID_HEADER]: requestId,
           ...rateLimitHeaders,
           "x-tomato-cache": cacheStatus,

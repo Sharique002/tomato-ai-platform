@@ -1,12 +1,26 @@
 # Tomato AI — Status & Milestone Acceptance Matrix
 
-**Last Updated:** 2026-12-27 (Phase 09.3 — Final Deployment Readiness & India AI Open Submission Prep)
+**Last Updated:** 2026-12-27 (Phase 09.4 — Final Compliance Audit, Vercel Compatibility & Deployment Readiness)
 **Budget:** ₹0 local development only
 
-> **Verification scope note:** GitHub Actions CI (`ci.yml`) runs `npm run typecheck` and `npm run test` (unit/contract tests with mocked providers). Real PostgreSQL 16 + `pgvector` tests (`npm run test:pg`), Wrangler dry-runs, DB ACL audits, and G2 mock-upstream load tests run locally against `/home/shari/tomato-ai-lab`.
+> **Verification scope note:** GitHub Actions CI (`ci.yml`) runs `npm run typecheck` and `npm run test` (unit/contract tests with mocked providers). Real PostgreSQL 16 + `pgvector` tests (`npm run test:pg`), Wrangler dry-runs, Vercel `esbuild` checks, DB ACL audits, and G2 mock-upstream load tests run locally against `/home/shari/tomato-ai-lab`.
+
+## Phase 09.4 — Compliance Audit, Vercel Compatibility & Release Candidate
+**Status: CLOUDFLARE & VERCEL ADAPTERS VERIFIED; PUBLIC DEPLOYMENT BLOCKED ON ACCOUNT AUTH & SECRETS**
+
+| Item | Status | Evidence |
+|---|---|---|
+| Vercel Node.js Function adapters (`apps/gateway/api/index.ts` → `src/vercel.ts`, `apps/refund-agent/api/index.ts` → `src/vercel.ts`, `vercel.json` for both; zero logic duplication) | `TESTED` + `BUNDLE_VERIFIED` | `apps/gateway/tests/vercel.adapter.test.ts` (3 tests); `esbuild` external bundles: `204.4kb` (gateway) / `56.2kb` (refund-agent) |
+| SSE proxy anti-buffering header (`x-accel-buffering: no`) | `TESTED` | `apps/gateway/src/app.ts` + `vercel.adapter.test.ts` |
+| Vercel Fluid Compute `waitUntil` bridge (`Symbol.for("@vercel/request-context")`, zero extra deps) | `TESTED` | `apps/gateway/src/observability/tracer.ts` + `vercel.adapter.test.ts` |
+| Full verification suite (Phase 09.4) | `PASSED` | `typecheck`: 5/5; `test`: `18/18` files (`107/107`); `test:pg`: `9/9`; `demo:refund-agent`: `8/8` (`28/28` offline scenarios); CF gateway dry-run `1727.16 KiB / gzip: 302.71 KiB`; CF refund-agent dry-run `908.44 KiB / gzip: 150.65 KiB` |
+| Honest audit findings | `RECORDED` | M5 prompt-injection detection exists in `apps/refund-agent`, not gateway-wide; M6 4-way eval (`vA/vB × mA/mB`) exists (`mock` default, `live` gated by `ENABLE_LIVE_EVAL_RUNS`); G1 team/key CRUD Admin UI, G3 shadow traffic, MCP, A/B traffic routing, and Hindi PII are not implemented |
+| G2 50-stream benchmark reproduction | `MEASURED` | Idle WSL (Phase 09.3): p95 `30.75 ms` cold / `13.39 ms` warm; loaded post-restart WSL (`loadavg 1.69`, 50M loop `793.9 ms`): p95 `87.19–91.46 ms` cold / `54.67–67.30 ms` warm |
+| Documentation added | `COMPLETE` | [DEPLOYMENT.md](../DEPLOYMENT.md), [AI_USAGE.md](../AI_USAGE.md), updated `README.md` & `ARCHITECTURE.md` |
+| Public HTTPS deployment (Cloudflare / Vercel / Neon) | `BLOCKED` | `wrangler`, `vercel`, `neonctl`, `gh` unauthenticated/missing; zero provider secrets locally |
 
 ## Phase 09.3 — Final Deployment Readiness, Hardening & Submission Prep
-**Status: CODE & CONFIG RELEASE-READY; REMOTE PUBLIC DEPLOYMENT BLOCKED ON ACCOUNT AUTH & SECRETS**
+**Status: COMPLETE & CI GREEN** *(`92c096a` / run `52028297642`)*
 
 ### Preserved Audited Fixes (from Phase 09.2 working tree)
 - `apps/refund-agent/server.mjs`: HTTP `413 payload_too_large` handling without premature socket teardown (`Content-Length` pre-check, `req.pause()`, `Connection: close`, post-`end` drain), IPv6 `formatHostForUrl()`, guarded `offline_mock` `JSON.parse`.

@@ -54,7 +54,8 @@ Official published free-tier limits checked December 2026:
 
 | Service | Free Tier Limits | Credit Card Required? | Auto-Bill / Overage? | Sleep / Pause Behavior | Selected? |
 |---|---|---|---|---|---|
-| **Cloudflare Workers Free** (Gateway + Refund Agent) | 100,000 req/day, 10 ms CPU/invocation, 128 MB RAM, 50 external subrequests/req, 64 MiB uncompressed bundle (`1.73 MiB` / `0.91 MiB` actual) | No | No (fails at daily cap until 00:00 UTC) | Never sleeps | **Yes** — both Workers fit comfortably |
+| **Cloudflare Workers Free** (Gateway + Refund Agent) | 100,000 req/day, 10 ms CPU/invocation, 128 MB RAM, 50 external subrequests/req, 64 MiB uncompressed bundle (`1.73 MiB` / `0.91 MiB` actual) | No | No (fails at daily cap until 00:00 UTC) | Never sleeps | **Yes (Primary)** |
+| **Vercel Hobby** (Gateway + Refund Agent adapters) | 1M invocations/mo, 4 CPU-hrs/mo, 360 GB-hrs/mo, 2 GB / 1 vCPU fixed, 300s max duration, 100 GB transfer, 250 MB bundle | No | No (pauses temporarily; **non-commercial only**) | Fluid Compute cold starts | **Secondary adapter** (`api/index.ts` → `src/vercel.ts`) |
 | **Cloudflare Hyperdrive Free** | Included on Workers Free (~20 max origin conns, resets daily 00:00 UTC, zero egress fees) | No | No | Never sleeps | **Yes** — pools Neon connections |
 | **Neon Free PostgreSQL** (`pgvector` included) | 1 GB storage/project, 100 CU-hrs/project/month, 5 GB egress/project | No | No (suspends at cap; data not deleted) | Auto-suspends after 5 min idle (cold start on wake; cannot disable on Free) | **Yes** — best ₹0 PG16 + `pgvector` fit |
 | **Cloudflare Workers AI Free** | 10,000 Neurons/day (resets 00:00 UTC) | No | No on Free plan | Never sleeps | **Yes** (Provider B + embeddings) |
@@ -78,16 +79,27 @@ On Neon PostgreSQL, the default owner role `neondb_owner` (and roles created via
 - **Public evaluator hook abuse protection:** `POST /api/eval/team` stays open when `ENABLE_EVAL_ENDPOINTS="true"` (`[env.production]`) with exact `{ "api_key": "tmt_..." }` contract, guarded by an isolate-local fixed 60s window limiter (`EVAL_TEAM_RPM_LIMIT`, default `30`/min/IP via `cf-connecting-ip` / `x-forwarded-for`, returns `429 eval_team_rate_limited` with `Retry-After`). Trade-off: isolate-local buckets reset across cold starts/PoPs; Cloudflare WAF rate-limiting rules can harden further at no extra code change.
 - **Worker fail-closed entrypoint:** `apps/refund-agent/src/worker.ts` rejects missing or non-HTTPS `GATEWAY_BASE_URL` with `503 gateway_not_configured` (unless `ALLOW_HTTP_GATEWAY="true"` explicitly for local testing).
 
+## Vercel Compatibility & Dual-Runtime Adapters (Phase 09.4)
+
+Only two Cloudflare-specific hooks exist across the entire codebase: `c.executionCtx.waitUntil` (`apps/gateway/src/app.ts`) and optional `env.HYPERDRIVE?.connectionString` (`apps/gateway/src/env.ts`, already falling back to `env.DATABASE_URL`). `packages/providers/src/cloudflare-workers-ai.ts` uses Cloudflare's REST API via `fetch` (no `env.AI` binding required), so M4 semantic cache embeddings (`@cf/baai/bge-small-en-v1.5`) work identically on both runtimes.
+
+- **Because `hono@5.0.6` has no `./vercel` export**, dedicated Web-standard adapters (`apps/gateway/api/index.ts` → `src/vercel.ts` and `apps/refund-agent/api/index.ts` → `src/vercel.ts`) wrap the exact same Hono apps with zero logic duplication, passing `process.env` explicitly as Hono bindings.
+- **SSE anti-buffering:** `POST /v1/chat/completions` emits `x-accel-buffering: no` alongside `cache-control: no-cache, no-transform` for reliable streaming across Vercel and reverse proxies.
+- **Async traces on Vercel Fluid Compute:** `scheduleTracePersist()` in `apps/gateway/src/observability/tracer.ts` checks `options.traceScheduler` → Cloudflare `executionCtx.waitUntil` → zero-dependency `globalThis[Symbol.for("@vercel/request-context")]?.get?.()?.waitUntil` → `void task`.
+- **Database on Vercel:** Point `DATABASE_URL` at Neon's pooled `tomato_app` endpoint (`?sslmode=require`) instead of Hyperdrive. See [DEPLOYMENT.md](DEPLOYMENT.md) for the complete Option A / B / C matrix and terms check.
+
 ## G2 Performance Measurement (Mock Upstream, ₹0)
 
 Measured via `node scripts/load-test-stream.mjs` on Node `v22.24.0` (`linux-x64`, 8 CPUs), in-process Hono `app.request()` with in-memory `TeamRepository` and mocked 3-chunk SSE upstream (excludes PostgreSQL/Hyperdrive network RTT and real LLM latency):
 
-| Scenario | Concurrency | Requests | Success / Errors | Throughput | Total p50 / p95 | Gateway Overhead p50 / p95 / max | RSS / Heap |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `mock_upstream_0ms` (cold first batch) | 50 | 50 | 50 / 0 (`0%`) | 1298.06 req/s | 24.74 / 30.75 ms | 24.74 / **30.75** / 31.34 ms | 84.8 / 22.0 MB |
-| `mock_upstream_15ms` (warm batch) | 50 | 50 | 50 / 0 (`0%`) | 1550.70 req/s | 25.73 / 28.39 ms | 10.73 / **13.39** / 13.46 ms | 88.2 / 18.4 MB |
+| Run / Scenario | Concurrency | Success / Errors | Throughput | Gateway Overhead p50 / p95 / max |
+|---|---:|---:|---:|---:|
+| Phase 09.3 idle WSL — `mock_upstream_0ms` (cold) | 50 | 50 / 0 (`0%`) | 1298.06 req/s | 24.74 / **30.75** / 31.34 ms |
+| Phase 09.3 idle WSL — `mock_upstream_15ms` (warm) | 50 | 50 / 0 (`0%`) | 1550.70 req/s | 10.73 / **13.39** / 13.46 ms |
+| Phase 09.4 loaded WSL (`loadavg 1.69`, 50M loop `793.9 ms`) — `0ms` | 50 | 50 / 0 (`0%`) | 413.65–464.77 req/s | 66.30–71.17 / **87.19–91.46** / 89.09–92.75 ms |
+| Phase 09.4 loaded WSL (`loadavg 1.69`, 50M loop `793.9 ms`) — `15ms` | 50 | 50 / 0 (`0%`) | 537.82–556.65 req/s | 50.62–55.54 / **54.67–67.30** / 55.36–67.36 ms |
 
-Both scenarios stay well under the G2 `< 50 ms` p95 gateway-overhead target in isolate execution. Real end-to-end latency will additionally include Hyperdrive + Neon query RTT (and Neon auto-suspend cold wake after 5 min idle) plus upstream LLM inference time.
+Under unthrottled single-core conditions, isolate overhead stays well under `< 50 ms` p95; under post-restart WSL CPU contention (~3× slower bare JS loop), p95 exceeded 50 ms. Real public-deployment latency (adding Hyperdrive/Neon RTT and upstream LLM latency) remains unverified until deployed.
 
 ## M7 Observability, Tracing, Metrics & Spend Visibility (`0006` + `0007`)
 

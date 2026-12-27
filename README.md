@@ -2,16 +2,16 @@
 
 **The LLM Gateway 40 Teams Ship On** — an OpenAI-compatible multi-provider LLM gateway designed for 40 product teams on a **strict ₹0 development & deployment budget**, built with Node.js 22, TypeScript, Hono, Cloudflare Workers, Groq (`openai/gpt-oss-20b`), Cloudflare Workers AI (`@cf/zai-org/glm-4.7-flash` chat + `@cf/baai/bge-small-en-v1.5` 384-d embeddings), and PostgreSQL 16 + `pgvector`.
 
-> **Current Phase: Phase 09.3 — Deployment-Ready Release Candidate (All M1–M8 Milestones Complete & Hardened)**
-> Repository code, security hardening, Cloudflare Worker configs for both services (`apps/gateway` + `apps/refund-agent`), Neon `SECURITY DEFINER` / `BYPASSRLS` audit tooling, G2 streaming load test, and all automated tests are verified locally.
+> **Current Phase: Phase 09.4 — Final Compliance Audit, Vercel & Cloudflare Compatibility, and Release Candidate**
+> Primary target remains **Cloudflare Workers Free + Hyperdrive Free + Neon Free**. Zero-duplication **Vercel Node.js Function adapters** (`api/index.ts` → `src/vercel.ts`) are now also implemented, tested, and bundle-verified alongside `x-accel-buffering: no` and Vercel Fluid Compute `waitUntil` support. See [DEPLOYMENT.md](DEPLOYMENT.md) and [AI_USAGE.md](AI_USAGE.md).
 
 ## Public Deployment Status (Honest)
 
 | Component | Target Host (₹0, No Credit Card) | Public URL | Status |
 |---|---|---|---|
-| **Tomato AI Gateway** | Cloudflare Workers Free (`[env.production]` in `apps/gateway/wrangler.toml`) | **Pending deployment** | Blocked locally: `wrangler` is not logged in and `GROQ_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, and Neon Hyperdrive ID are not configured in this environment. |
-| **PostgreSQL 16 + pgvector** | Neon Free + Cloudflare Hyperdrive Free | **Pending provisioning** | Blocked locally: no Neon account/CLI (`neonctl`) authenticated. Local PG16 + `pgvector 1.0.0` lab verified. |
-| **Refund-Resolution Agent** | Cloudflare Workers Free (`apps/refund-agent/wrangler.toml`) | **Pending deployment** | Blocked on Gateway public HTTPS URL + `wrangler login`. Pure Web-standard Worker dry-run verified (`908.44 KiB / gzip: 150.65 KiB`). |
+| **Tomato AI Gateway** | Cloudflare Workers Free (primary) / Vercel Node.js Functions (secondary adapter) | **Pending deployment** | Blocked locally: `wrangler` & `vercel` are not logged in; `GROQ_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, and Neon DB URL/Hyperdrive ID are absent. |
+| **PostgreSQL 16 + pgvector** | Neon Free + Cloudflare Hyperdrive Free (or Neon pooled URL on Vercel) | **Pending provisioning** | Blocked locally: no Neon account/CLI (`neonctl`) authenticated. Local PG16 + `pgvector 1.0.0` lab verified. |
+| **Refund-Resolution Agent** | Cloudflare Workers Free (primary) / Vercel Node.js Functions (secondary adapter) | **Pending deployment** | Blocked on Gateway public HTTPS URL + account auth. Worker dry-run (`908.44 KiB / gzip: 150.65 KiB`) and Vercel bundle (`56.2kb`) verified. |
 
 No localhost URL, temporary tunnel, or expiring preview account is misrepresented as a public deployment. See [DEVELOPMENT.md](DEVELOPMENT.md#zero-cost-public-deployment-runbook) for exact one-shot deployment steps once accounts are authenticated.
 
@@ -77,17 +77,18 @@ npm run dev:refund-agent
 
 ## Verification Commands & Latest Verified Results
 
-| Command | Result (Phase 09.3, Node `v22.24.0`, local WSL2) |
+| Command | Result (Phase 09.4, Node `v22.24.0`, local WSL2) |
 |---|---|
 | `npm run typecheck` | Passed (`0` errors across all 5 workspaces) |
-| `npm run test` | `17/17` test files, `104/104` tests passed (incl. competition contracts & Worker fail-closed tests) |
+| `npm run test` | `18/18` test files, `107/107` tests passed (incl. competition contracts, Worker fail-closed & Vercel adapter tests) |
 | `npm run test:pg` | `9/9` real PostgreSQL 16 + `pgvector 1.0.0` `tomato_app` RLS/concurrency tests passed |
 | `npm run demo:refund-agent` | `2/2` files, `8/8` tests passed (`28/28` mocked/offline evaluation scenarios — not live model accuracy) |
 | `npm --workspace=@tomato-ai/refund-agent run build` | Passed (`dist/index.mjs 893.5kb`) |
-| `npm run check:gateway-bundle` | Passed, zero warnings (`1726.66 KiB / gzip: 302.52 KiB`) |
+| `npm run check:gateway-bundle` | Passed, zero warnings (`1727.16 KiB / gzip: 302.71 KiB`) |
 | `apps/refund-agent` Worker dry-run | Passed (`908.44 KiB / gzip: 150.65 KiB`) |
-| `node scripts/db-provision-app-role.mjs --verify-only` | Passed (`tomato_app` unprivileged, `pgvector 1.0.0`, all 7 `SECURITY DEFINER` helpers verified: `owner_can_bypass_rls: true`, `public_exec: false`, `app_exec: true`) |
-| `node scripts/load-test-stream.mjs` (G2, mock upstream) | `50/50` concurrent SSE streams, `0%` errors; overhead p50 `24.74 ms` / p95 `30.75 ms` (cold `0ms` mock), p50 `10.73 ms` / p95 `13.39 ms` (warm `15ms` mock) |
+| Vercel `api/index.ts` `esbuild` bundle check | Passed (`gateway`: `204.4kb`, `refund-agent`: `56.2kb`, `--packages=external`) |
+| `node scripts/db-provision-app-role.mjs --verify-only` | Passed (`tomato_app` unprivileged, `pgvector 1.0.0`, all 7 `SECURITY DEFINER` helpers verified) |
+| `node scripts/load-test-stream.mjs` (G2, mock upstream) | `50/50` (`0%` error): Phase 09.3 idle run p95 `30.75 ms` cold / `13.39 ms` warm; Phase 09.4 loaded/throttled WSL run (`loadavg 1.69`, 50M loop `793.9 ms`) p95 `87.19–91.46 ms` cold / `54.67–67.30 ms` warm |
 
 > **Scope note:** GitHub Actions CI (`ci.yml`) runs `npm run typecheck` and `npm run test` (mocked providers, zero quota spent). Real PostgreSQL 16 tests (`npm run test:pg`), Wrangler dry-runs, and live load checks run locally against `/home/shari/tomato-ai-lab`.
 
@@ -122,18 +123,12 @@ Supported contracts: `POST /v1/chat/completions` (`stream: true`, tool calling, 
 - **Free-tier provider quotas:** Groq Free (~10 RPM / 100 RPD / 8k TPM per model) and Cloudflare Workers AI Free (10,000 Neurons/day) limit sustained live load; automated tests and G2 load testing use mocked upstreams.
 - **Pricing metadata:** No vendor rates or FX conversions are hardcoded or invented. `ENFORCE_INR_BUDGET` defaults to `false` until verified `PROVIDER_COST_PROFILES_JSON` and `USD_TO_INR_RATE` are supplied.
 - **In-memory state:** Circuit breaker, EWMA latency tracker, `evalTeamRateBuckets`, `persistFailureCounter`, and `apps/refund-agent` drafts/tickets are isolate-local / in-memory (no real payments, no reviewer SSO/IdP, and revoked gateway keys are not independently revalidated on every local draft approval).
-- **Pending optional endpoints:** `GET /v1/models` and `POST /v1/embeddings` return `501` (`not_implemented_error`); semantic cache embeddings run internally via Cloudflare Workers AI.
+- **Gateway vs agent scope:** Gateway implements PII redaction (incl. nested tool/refusal/schema fields), `blocked_topics`, JSON Schema validation + 1 repair, and static ReDoS rejection, but deterministic **prompt-injection detection** currently lives in `apps/refund-agent` (not gateway-wide).
+- **Good-to-have / bonus gaps:** G1 (`GET /dashboard`) provides observability & spend visibility rather than a full team/key/routing CRUD Admin UI. G3 (shadow traffic), MCP server, A/B routing traffic splits, and Hindi/Devanagari PII detection are not implemented.
+- **Pending optional endpoints:** `GET /v1/models` and `POST /v1/embeddings` return `501` (`not_implemented_error`); semantic cache embeddings run internally via Cloudflare Workers AI REST API.
 
 ## AI Usage Log
 
-This repository was developed with AI engineering assistance (Antigravity / Gemini coding agent) under the developer's direction, constraints, and review:
+See [AI_USAGE.md](AI_USAGE.md) for the complete, transparent record of AI engineering assistance (architecture, code generation, debugging, testing, and documentation). Every reported metric, test count, bundle size, and CI result matches actual executed output; blocked remote items are explicitly disclosed.
 
-- **Architecture & design:** Multi-tenant PostgreSQL `FORCE RLS` + `SECURITY DEFINER` design, Hono Cloudflare Worker gateway layout, M2–M8 subsystem boundaries, and zero-cost hosting research.
-- **Code generation:** TypeScript implementations across `@tomato-ai/contracts`, `@tomato-ai/providers`, `@tomato-ai/db`, `@tomato-ai/gateway`, and `@tomato-ai/refund-agent`, plus migration SQL (`0001`–`0007`), `scripts/db-provision-app-role.mjs`, and `scripts/load-test-stream.mjs`.
-- **Debugging & security hardening:** Fixed HTTP `413` premature socket teardown, `409` idempotency-key conflicts, IPv6 URL formatting, nested-field PII redaction, ReDoS regex validation, `PUBLIC` ACL revocation on admin functions, honest partial-pricing reporting, and request body limits.
-- **Test creation & verification:** Unit/contract Vitest suites (`104` tests), real PostgreSQL 16 RLS/concurrency suite (`9` tests), M8 `28`-scenario offline evaluation dataset, Worker bundle dry-runs, and G2 mock-upstream load benchmark.
-- **Documentation & review:** Drafted `README.md`, `ARCHITECTURE.md`, `DEVELOPMENT.md`, and `docs/STATUS.md`, ensuring every claim matches actual executed command output.
-
-All commands, builds, database migrations, and tests were actually executed and inspected locally; unexecuted or credential-blocked items (live remote deployment) are explicitly disclosed rather than fabricated.
-
-See [ARCHITECTURE.md](ARCHITECTURE.md), [DEVELOPMENT.md](DEVELOPMENT.md), and [docs/STATUS.md](docs/STATUS.md) for details.
+See [ARCHITECTURE.md](ARCHITECTURE.md), [DEPLOYMENT.md](DEPLOYMENT.md), [DEVELOPMENT.md](DEVELOPMENT.md), and [docs/STATUS.md](docs/STATUS.md) for details.
