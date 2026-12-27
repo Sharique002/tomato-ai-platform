@@ -4,6 +4,7 @@ import { createRefundAgentApp } from "./app";
 export interface RefundAgentWorkerEnv {
   GATEWAY_BASE_URL?: string;
   ALLOW_HTTP_GATEWAY?: string;
+  TOMATO_GATEWAY?: { fetch: typeof fetch };
 }
 
 const appCache = new Map<string, ReturnType<typeof createRefundAgentApp>>();
@@ -26,12 +27,21 @@ function normalizeGatewayBaseUrl(env: RefundAgentWorkerEnv): string | null {
   return raw.replace(/\/+$/, "");
 }
 
-function getAppForGateway(gatewayBaseUrl: string) {
-  let cached = appCache.get(gatewayBaseUrl);
+function getAppForGateway(
+  gatewayBaseUrl: string,
+  gatewayFetch?: typeof fetch
+) {
+  const cacheKey = `${gatewayBaseUrl}::${gatewayFetch ? "service" : "public"}`;
+  let cached = appCache.get(cacheKey);
+
   if (!cached) {
-    cached = createRefundAgentApp({ gatewayBaseUrl });
-    appCache.set(gatewayBaseUrl, cached);
+    cached = createRefundAgentApp({
+      gatewayBaseUrl,
+      fetchImpl: gatewayFetch ?? fetch
+    });
+    appCache.set(cacheKey, cached);
   }
+
   return cached;
 }
 
@@ -58,6 +68,7 @@ export default {
       );
     }
 
-    return getAppForGateway(gatewayBaseUrl).fetch(request);
+    const gatewayFetch = env.TOMATO_GATEWAY?.fetch.bind(env.TOMATO_GATEWAY);
+    return getAppForGateway(gatewayBaseUrl, gatewayFetch).fetch(request);
   }
 };

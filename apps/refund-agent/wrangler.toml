@@ -18,3 +18,7 @@ name = "tomato-refund-agent"
 [env.production.vars]
 ALLOW_HTTP_GATEWAY = "false"
 # GATEWAY_BASE_URL = "https://<REPLACE_WITH_TOMATO_GATEWAY_WORKERS_URL>"
+
+[[env.production.services]]
+binding = "TOMATO_GATEWAY"
+service = "tomato-ai-gateway"
