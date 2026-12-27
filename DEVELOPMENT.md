@@ -28,9 +28,13 @@
 | `npm run demo:refund-agent` | Run M8 offline deterministic refund-agent demo & 28-scenario mocked/offline eval | Local / CI |
 | `node scripts/load-test-stream.mjs` | Reproducible G2 50-concurrent SSE streaming overhead benchmark (mock upstream, ₹0) | Local |
 
-## Zero-Cost Public Deployment Runbook (₹0 — No Credit Card)
+## Zero-Cost Public Deployment Runbook (Live Since December 27, 2026)
 
-> **Prerequisites (user-authenticated):** Cloudflare Free account, Neon Free account, Groq Free API key, and Cloudflare Workers AI token. Do **not** enable Workers Paid, Neon Launch, or credit-card overages.
+> **Production status:** Deployed and verified at commit `76620b56bd305dada30e817732728fbb10ea5405` (CI Run `#21` / `52122669915` — `SUCCESS`):
+> - Gateway: `https://tomato-ai-gateway.tomato-ai-gateway.workers.dev/` (Hyperdrive binding `HYPERDRIVE` → Neon PostgreSQL Singapore, `tomato_app`, remote `pgvector 0.8.7`)
+> - Refund Agent: `https://tomato-refund-agent.tomato-ai-gateway.workers.dev/` (`TOMATO_GATEWAY` Service Binding; `/health` HTTP `200`, `simulated_only: true`)
+>
+> Selected free-tier services are used with no paid upgrades intentionally provisioned (not an independently audited zero invoice). Use the commands below for reproduction or redeployment; never enable Workers Paid, Neon Launch, or credit-card overages.
 
 ```bash
 # 1. Authenticate Wrangler (interactive browser OAuth)
@@ -51,7 +55,7 @@ node scripts/db-provision-app-role.mjs --verify-only
 # 4. Create Cloudflare Hyperdrive config using tomato_app (NEVER neondb_owner)
 npx wrangler hyperdrive create tomato-ai-prod \
   --connection-string="postgresql://tomato_app:<TOMATO_APP_DB_PASSWORD>@<NEON_UNPOOLED_HOST>/neondb?sslmode=require"
-# Copy the returned Hyperdrive ID into [[env.production.hyperdrive]] in apps/gateway/wrangler.toml (uncomment it).
+# Store the returned Hyperdrive ID in [[env.production.hyperdrive]] in apps/gateway/wrangler.toml.
 
 # 5. Upload Gateway secrets and deploy (ENABLE_EVAL_ENDPOINTS="true" in [env.production])
 cd apps/gateway
@@ -61,31 +65,31 @@ npx wrangler secret put CLOUDFLARE_API_TOKEN --env production
 npx wrangler secret put TOMATO_ADMIN_API_KEY --env production   # optional high-entropy secret (never tmt_*)
 npx wrangler deploy --env production
 
-# 6. Deploy Refund-Resolution Reference Agent Worker (pure Web-standard Hono, zero provider keys)
+# 6. Deploy Refund-Resolution Reference Agent Worker (Service Binding TOMATO_GATEWAY, zero provider keys)
 cd ../refund-agent
-npx wrangler deploy --env production --var GATEWAY_BASE_URL:https://<YOUR_GATEWAY_WORKERS_URL>
+npx wrangler deploy --env production --var GATEWAY_BASE_URL:https://tomato-ai-gateway.tomato-ai-gateway.workers.dev
 
 # 7. Rollback procedure (if a bad deploy occurs)
 npx wrangler deployments list --env production
 npx wrangler rollback --env production
 ```
 
-### Post-Deploy Public Verification Checklist
-1. `GET https://<GATEWAY_URL>/health` → `200`, `environment: "production"`, no `refund-resolution-agent` in `notImplemented`.
-2. `GET https://<GATEWAY_URL>/api/eval/providers` → `200`, `{"providers":["groq","cloudflare-workers-ai"]}`.
-3. `POST https://<GATEWAY_URL>/api/eval/team` → `201`, `{"api_key":"tmt_..."}`.
-4. `POST https://<GATEWAY_URL>/v1/chat/completions` (`stream: true`, tools, `json_schema`, `model: "auto"`, `X-Tomato-Chaos: fail-provider=groq` and reverse) — use minimal requests to conserve free daily quota!
-5. `GET https://<GATEWAY_URL>/dashboard` (incognito browser) — zero console errors, strict CSP, `X-Frame-Options: DENY`.
-6. `GET https://<REFUND_AGENT_URL>/` & `/health`, submit one order resolution (`ORD-1002`), approve/reject simulated draft, verify gateway trace appears.
+### Post-Deploy Public Verification Checklist (Verified December 27, 2026)
+Automated **GitHub Actions CI** (`ci.yml`, Run `#21` / `52122669915`) runs mocked `typecheck` + `test` only. Separate **manual production smoke checks** on December 27, 2026 verified:
+1. `GET https://tomato-ai-gateway.tomato-ai-gateway.workers.dev/` & `/health` → `200`, `databaseConfigured: true`, Groq & Workers AI configured (`CLOSED`).
+2. `GET https://tomato-ai-gateway.tomato-ai-gateway.workers.dev/api/eval/providers` → `200`, `{"providers":["groq","cloudflare-workers-ai"]}`.
+3. `GET https://tomato-refund-agent.tomato-ai-gateway.workers.dev/` & `/health` → `200`, `simulated_only: true`, `direct_provider_access: false`.
+4. Live end-to-end `ORD-1002` refund workflow → deterministic `eligible` / `INR 850` / `POL-REFUND-DMG-14`, live **Groq** `openai/gpt-oss-20b` (`3,497 ms`, schema valid, `0` repairs, `10` stages), simulated draft created & approved by `demo-human-reviewer`.
+5. Keep live tests minimal to conserve free daily quotas; Cloudflare Workers AI live inference, `/v1/models`, and `/v1/embeddings` remain unverified/unimplemented.
 
-## Reliability & Uptime Checklist Through 31 January 2027 (₹0)
+## Reliability & Uptime Checklist Through 31 January 2027 (₹0 Design Objective)
 
-- **Hosting availability:** Cloudflare Workers Free stays online continuously (no inactivity sleep) within `100,000 req/day`. Monitor usage in Cloudflare Dashboard → Workers & Pages.
+- **Hosting availability:** Cloudflare Workers Free does not apply inactivity sleep (subject to Cloudflare platform availability and the `100,000 req/day` Free limit). Monitor usage in Cloudflare Dashboard → Workers & Pages.
 - **Database availability:** Neon Free auto-suspends after 5 min idle and wakes on first query (expect ~1–3s cold-wake latency); stays within `100 CU-hours/mo`, `1 GB` storage, and `5 GB` egress. Run `node scripts/db-prune-traces.mjs --days 30` manually if `request_traces` grows.
 - **Provider quota conservation:** Groq Free (~10 RPM / 100 RPD / 8k TPM) and Cloudflare Workers AI Free (10,000 Neurons/day) reset daily (`00:00 UTC`). Never point synthetic load tests or uptime pollers at `POST /v1/chat/completions`; poll `GET /health` only.
 - **Data export / backup:** Neon Free retains point-in-time history within free window; take periodic `pg_dump --schema-only` / logical backups locally via `MIGRATION_DATABASE_URL` without committing dumps.
 - **Secret rotation & rollback:** Rotate `GROQ_API_KEY`, `CLOUDFLARE_API_TOKEN`, or `TOMATO_ADMIN_API_KEY` via `wrangler secret put --env production` without redeploying code; roll back Worker releases via `wrangler rollback --env production`.
-- **No laptop dependency:** Once deployed to Cloudflare Workers + Neon Free, neither `localhost` nor this WSL2 session is required.
+- **No laptop dependency:** Production runs on Cloudflare Workers Free + Neon PostgreSQL (Singapore); neither `localhost` nor this WSL2 session is required.
 
 ## M8 Refund-Resolution Reference Agent (Local Mode)
 
@@ -105,7 +109,7 @@ REFUND_AGENT_MODE=offline_mock npm run dev:refund-agent
 | `REFUND_AGENT_PORT` | `8788` | Local bind port (`0`–`65535`) |
 | `TOMATO_GATEWAY_URL` | `http://127.0.0.1:8787` | Local Tomato AI gateway base URL (direct Groq/Cloudflare URLs rejected) |
 | `REFUND_AGENT_MODE` | `gateway` | `gateway` or `offline_mock` |
-| `GATEWAY_BASE_URL` | *(required on Worker)* | HTTPS Tomato AI Gateway URL for `apps/refund-agent/src/worker.ts` |
+| `GATEWAY_BASE_URL` | *(required on Worker)* | HTTPS Tomato AI Gateway URL for `apps/refund-agent/src/worker.ts` (uses Service Binding `TOMATO_GATEWAY` when bound in production) |
 
 Press `Ctrl+C` (`SIGINT`) or send `SIGTERM` for graceful shutdown.
 

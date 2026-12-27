@@ -1,12 +1,31 @@
 # Tomato AI — Status & Milestone Acceptance Matrix
 
-**Last Updated:** 2026-12-27 (Phase 09.4 — Final Compliance Audit, Vercel Compatibility & Deployment Readiness)
-**Budget:** ₹0 local development only
+**Last Updated:** 2026-12-27 (Mission 20 — Production Deployed & Verified on Cloudflare Workers + Neon Singapore)
+**Budget:** ₹0 design objective (selected free-tier services; no paid upgrades intentionally provisioned — not an independently audited zero invoice)
 
-> **Verification scope note:** GitHub Actions CI (`ci.yml`) runs `npm run typecheck` and `npm run test` (unit/contract tests with mocked providers). Real PostgreSQL 16 + `pgvector` tests (`npm run test:pg`), Wrangler dry-runs, Vercel `esbuild` checks, DB ACL audits, and G2 mock-upstream load tests run locally against `/home/shari/tomato-ai-lab`.
+> **Verification scope note:** GitHub Actions CI (`ci.yml`) runs `npm run typecheck` and `npm run test` (unit/contract tests with mocked providers). Real PostgreSQL 16 + `pgvector 1.0.0` tests (`npm run test:pg`), Wrangler dry-runs, Vercel `esbuild` checks, DB ACL audits, and G2 mock-upstream load tests run locally against `/home/shari/tomato-ai-lab`. **Manual production smoke tests** were executed separately against the live Cloudflare Workers + Neon Singapore deployment on December 27, 2026.
 
-## Phase 09.4 — Compliance Audit, Vercel Compatibility & Release Candidate
-**Status: CLOUDFLARE & VERCEL ADAPTERS VERIFIED; PUBLIC DEPLOYMENT BLOCKED ON ACCOUNT AUTH & SECRETS**
+## Live Production Deployment & Verification (December 27, 2026)
+**Status: LIVE & VERIFIED** *(commit `76620b56bd305dada30e817732728fbb10ea5405`, GitHub Actions Run `#21` / [52122669915](https://github.com/Sharique002/tomato-ai-platform/actions/runs/52122669915) — `SUCCESS`, `Typecheck and Test` ~20s total)*
+
+| Component / Check | Result (December 27, 2026) | Notes |
+|---|---|---|
+| Tomato AI Gateway (`https://tomato-ai-gateway.tomato-ai-gateway.workers.dev/`) | `LIVE_VERIFIED` | `/` HTTP `200`, `/health` HTTP `200`, `databaseConfigured: true` |
+| Providers & breakers | `CONFIGURED` | Groq configured (`CLOSED`), Cloudflare Workers AI configured (`CLOSED`); `/api/eval/providers` returned `groq` & `cloudflare-workers-ai` |
+| Neon PostgreSQL + Hyperdrive | `LIVE_VERIFIED` | Singapore region, Hyperdrive binding `HYPERDRIVE`, restricted role `tomato_app`, remote `pgvector 0.8.7` |
+| Refund-Resolution Agent (`https://tomato-refund-agent.tomato-ai-gateway.workers.dev/`) | `LIVE_VERIFIED` | `/` HTTP `200`, `/health` HTTP `200`, `simulated_only: true`, `direct_provider_access: false`, Service Binding `TOMATO_GATEWAY` |
+| End-to-end live AI refund workflow (`ORD-1002`) | `LIVE_VERIFIED` (Groq) | Ceramic Mug Set (cracked handle) → deterministic `eligible`, `INR 850`, `POL-REFUND-DMG-14` → **Groq** `openai/gpt-oss-20b`, `3,497 ms` gateway latency, JSON Schema valid, `0` repairs, `10` stages, simulated draft approved by `demo-human-reviewer` |
+| GitHub Actions CI (`ci.yml`) | `SUCCESS` | Run `#21` (`52122669915`) on `76620b5` — mocked unit/contract suite (~20s total) |
+
+### Prominent Production Limitations
+1. Refund Agent drafts and tickets are stored in isolate-local in-memory storage (not durable across Worker restarts/isolates).
+2. Refund approval is simulated (`simulated_only: true`), with no real financial transaction or external payment integration.
+3. Reviewer authentication is not a production SSO/IdP implementation; reviewer identity is client-supplied (not a production financial processing system).
+4. Cloudflare Workers AI is configured (`CLOSED`), but demonstrated live production inference was verified using **Groq** only.
+5. `/v1/models`, `/v1/embeddings`, Hindi/Devanagari PII handling, shadow traffic (`G3`), and MCP remain unimplemented.
+
+## Phase 09.4 — Compliance Audit, Vercel Compatibility & Release Candidate *(Historical Snapshot)*
+**Status: COMPLETE & CI GREEN** *(`e9b1c10` / run `52110616254`; note: public deployment was blocked at this earlier phase and subsequently completed on 2026-12-27 in `76620b5`)*
 
 | Item | Status | Evidence |
 |---|---|---|
@@ -17,7 +36,7 @@
 | Honest audit findings | `RECORDED` | M5 prompt-injection detection exists in `apps/refund-agent`, not gateway-wide; M6 4-way eval (`vA/vB × mA/mB`) exists (`mock` default, `live` gated by `ENABLE_LIVE_EVAL_RUNS`); G1 team/key CRUD Admin UI, G3 shadow traffic, MCP, A/B traffic routing, and Hindi PII are not implemented |
 | G2 50-stream benchmark reproduction | `MEASURED` | Idle WSL (Phase 09.3): p95 `30.75 ms` cold / `13.39 ms` warm; loaded post-restart WSL (`loadavg 1.69`, 50M loop `793.9 ms`): p95 `87.19–91.46 ms` cold / `54.67–67.30 ms` warm |
 | Documentation added | `COMPLETE` | [DEPLOYMENT.md](../DEPLOYMENT.md), [AI_USAGE.md](../AI_USAGE.md), updated `README.md` & `ARCHITECTURE.md` |
-| Public HTTPS deployment (Cloudflare / Vercel / Neon) | `BLOCKED` | `wrangler`, `vercel`, `neonctl`, `gh` unauthenticated/missing; zero provider secrets locally |
+| Public HTTPS deployment (Cloudflare / Vercel / Neon) | `BLOCKED` *(at Phase 09.4)* | *Historical:* CLI auth/secrets were absent during Phase 09.4; Cloudflare + Neon + Hyperdrive subsequently deployed on 2026-12-27 (`76620b5`). Vercel adapter remains undeployed. |
 
 ## Phase 09.3 — Final Deployment Readiness, Hardening & Submission Prep
 **Status: COMPLETE & CI GREEN** *(`92c096a` / run `52028297642`)*
@@ -38,11 +57,11 @@
 | Full verification suite | `PASSED` | `typecheck`: 5/5 workspaces; `test`: `17/17` files (`104/104`); `test:pg`: `9/9`; `demo:refund-agent`: `8/8` (`28/28` offline scenarios); refund build: `893.5kb` |
 | G2 50-concurrent streaming load test (`scripts/load-test-stream.mjs`, mock upstream, ₹0) | `MEASURED` | `50/50` (`0%` error); overhead p50 `24.74 ms` / p95 `30.75 ms` (cold `0ms` mock), p50 `10.73 ms` / p95 `13.39 ms` (warm `15ms` mock) |
 | Git history & working-tree secret scan | `CLEAN` | Zero real secrets found (only synthetic test strings & redaction regexes) |
-| Public HTTPS deployment (Neon Free + Hyperdrive Free + Cloudflare Workers Free) | `BLOCKED` | `wrangler` unauthenticated; `neonctl`/`gh`/cloud CLIs absent; `GROQ_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, Neon URL/Hyperdrive ID absent locally |
-| Public incognito browser checks & live 20-point public API checks | `NOT_VERIFIED` | Awaiting public deployment after user login & secret setup |
+| Public HTTPS deployment (Neon Free + Hyperdrive Free + Cloudflare Workers Free) | `BLOCKED` *(at Phase 09.3)* | *Historical:* unauthenticated prior to 2026-12-27 deployment (`76620b5`). |
+| Public incognito browser checks & live 20-point public API checks | `PARTIAL` *(manual smoke tests verified 2026-12-27)* | Gateway `/`, `/health`, `/api/eval/providers`, Refund Agent `/`, `/health`, and `ORD-1002` Groq workflow verified; full 20-point matrix and live Workers AI inference not claimed here. |
 
 ## Completed Prior Milestones (M1–M6.1)
-- **M1:** Locally verified & CI green (`7e4bb5a`, run `51949758117`; Neon Free + Hyperdrive deployment pending)
+- **M1:** Locally verified & CI green (`7e4bb5a`, run `51949758117`); deployed to Cloudflare Workers + Neon Singapore on 2026-12-27 (`76620b5`)
 - **M2:** Implemented, mock-tested & CI green (`843611a`, run `51953399352`)
 - **M3 / M3.1:** Locally verified & CI green (`b2b744f` / `51954620745`, `b4ee5c2` / `51955641700`)
 - **M4:** Complete locally & CI green (`38d0a58` / `51957353698`, docs `061d32d` / `51960103354`; live Cloudflare embedding call optional/manual)
@@ -113,4 +132,4 @@
 - Admin overview endpoint returns `{}` for `status_distribution` (detailed status distribution is returned on team overview).
 - Remote Neon deployment caveat: `app_admin_*` `SECURITY DEFINER` functions require an owner with `BYPASSRLS` (or separate `ADMIN_DATABASE_URL`) when `FORCE RLS` is enabled.
 - Trace retention pruning is manual/opt-in via `scripts/db-prune-traces.mjs` (no automatic cron configured).
-- Prior limitations unchanged: live Cloudflare embedding verification optional/manual, no scheduled semantic-cache TTL GC job, `POST /v1/embeddings` remains `501`, remote Neon Free + Hyperdrive deployment pending.
+- Prior limitations unchanged: live Cloudflare embedding verification optional/manual, no scheduled semantic-cache TTL GC job, `POST /v1/embeddings` remains `501`. *(Historical note: remote Neon + Hyperdrive deployment was completed on 2026-12-27 in `76620b5`.)*

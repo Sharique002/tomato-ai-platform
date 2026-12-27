@@ -5,22 +5,50 @@
 - **Edge runtime:** Cloudflare Workers (`compatibility_flags = ["nodejs_compat"]`) + Hono (`apps/gateway` and `apps/refund-agent`)
 - **Language / tooling:** TypeScript + Node.js 22
 - **Providers:** `groq` (`openai/gpt-oss-20b`, `reasoning_effort=low`, `include_reasoning=false`) and `cloudflare-workers-ai` (`@cf/zai-org/glm-4.7-flash`, `chat_template_kwargs.enable_thinking=false`; embeddings `@cf/baai/bge-small-en-v1.5`, 384-d)
-- **Database:** Local PostgreSQL 16 + `pgvector 1.0.0` (`/home/shari/tomato-ai-lab`, `127.0.0.1:55432`) via restricted `tomato_app` role (`NOSUPERUSER`, `NOBYPASSRLS`) and `FORCE ROW LEVEL SECURITY`. Remote target: Neon Free + Cloudflare Hyperdrive Free (pending account login & secret provisioning).
+- **Database:** Production runs on **Neon PostgreSQL (Singapore)** via **Cloudflare Hyperdrive (`HYPERDRIVE`)** with restricted application role `tomato_app` (`NOSUPERUSER`, `NOBYPASSRLS`), `FORCE ROW LEVEL SECURITY`, and remote `pgvector 0.8.7`. Local development lab (`/home/shari/tomato-ai-lab`, `127.0.0.1:55432`) runs PostgreSQL 16 + `pgvector 1.0.0`.
+- **Service-to-service communication:** `apps/refund-agent` invokes `apps/gateway` over Cloudflare Service Binding `TOMATO_GATEWAY` in production (`[[env.production.services]]`).
 
 ## Authoritative Milestone Map (M1–M8)
 
 | Milestone | Scope | Status |
 |---|---|---|
-| **M1** | Gateway, provider integration, streaming, tools and team API keys | Locally verified & CI green (Neon/Hyperdrive deploy pending) |
-| **M2** | Routing, fallback, retries, circuit breakers and chaos | Implemented, mock-tested & CI green |
+| **M1** | Gateway, provider integration, streaming, tools and team API keys | CI green (`7e4bb5a`) & live on Cloudflare Workers + Neon Singapore (`76620b5`, Dec 27, 2026) |
+| **M2** | Routing, fallback, retries, circuit breakers and chaos | Implemented, mock-tested, CI green & live (both breakers `CLOSED`) |
 | **M3 / M3.1** | Team budgets, token limits and RPM limits | Locally verified & CI green |
 | **M4** | Tenant-isolated semantic cache | Complete locally & CI green (`38d0a58`, run `51957353698`) |
-| **M5 / M5.1** | PII redaction, blocked topics, nested-field hardening & JSON Schema guardrails | Complete & CI green (`1185cee`, `d5060c2`) |
+| **M5 / M5.1** | PII redaction, blocked topics, nested-field hardening & JSON Schema guardrails | Complete & CI green (`1185cee`, `d5060c2`); live schema validation verified (`ORD-1002`, `0` repairs) |
 | **M6 / M6.1** | Prompt registry, datasets, evaluations, promotion & reliability hardening | Complete & CI green (`4f1ba10` / `51990003779`, `694a2e9` / `52010679562`) |
 | **M7 / M7.1** | Tracing, metrics, dashboard, spend visibility & ACL/cost-accuracy hardening | Complete & CI green (`ffe6882`, `8a0ade2`, `e6c96b2`) |
-| **M8 / M8.1 / M8.2** | Refund-resolution reference agent, item-validation/clock hardening, local HTTP runtime & Worker target | Complete (`eef23c4`, `f662b1b`, `d740629`); release-hardened (Phase 09.3) |
+| **M8 / M8.1 / M8.2** | Refund-resolution reference agent, item-validation/clock hardening, local HTTP runtime & Worker target | Complete (`eef23c4`, `f662b1b`, `d740629`); live on Cloudflare Workers via `TOMATO_GATEWAY` (`76620b5`, Run `#21`) |
 
-## System Architecture
+## Production Topology (Deployed December 27, 2026)
+
+```text
+Browser / Client
+    |
+    v
+Tomato Refund Agent
+    |
+    | Cloudflare Service Binding: TOMATO_GATEWAY
+    v
+Tomato AI Gateway
+    |
+    +---- Groq
+    |
+    +---- Cloudflare Workers AI
+    |
+    +---- Cloudflare Hyperdrive
+               |
+               v
+          Neon PostgreSQL
+          + pgvector
+```
+
+- **Gateway Worker:** `https://tomato-ai-gateway.tomato-ai-gateway.workers.dev/` (Hono on Cloudflare Workers Free; binds `HYPERDRIVE` pointing to restricted `tomato_app` role on Neon PostgreSQL Singapore with `pgvector 0.8.7`).
+- **Refund-Agent Worker:** `https://tomato-refund-agent.tomato-ai-gateway.workers.dev/` (Hono on Cloudflare Workers Free; binds `TOMATO_GATEWAY` Service Binding to `tomato-ai-gateway`; `direct_provider_access: false`).
+- **Provider verification scope:** Both `groq` and `cloudflare-workers-ai` are configured with `CLOSED` circuit breakers; the demonstrated live end-to-end production test (`ORD-1002`, `3,497 ms`, schema valid, `0` repairs) ran on **Groq** (`openai/gpt-oss-20b`).
+
+## Internal System Architecture
 
 ```mermaid
 flowchart TD
@@ -99,7 +127,7 @@ Measured via `node scripts/load-test-stream.mjs` on Node `v22.24.0` (`linux-x64`
 | Phase 09.4 loaded WSL (`loadavg 1.69`, 50M loop `793.9 ms`) — `0ms` | 50 | 50 / 0 (`0%`) | 413.65–464.77 req/s | 66.30–71.17 / **87.19–91.46** / 89.09–92.75 ms |
 | Phase 09.4 loaded WSL (`loadavg 1.69`, 50M loop `793.9 ms`) — `15ms` | 50 | 50 / 0 (`0%`) | 537.82–556.65 req/s | 50.62–55.54 / **54.67–67.30** / 55.36–67.36 ms |
 
-Under unthrottled single-core conditions, isolate overhead stays well under `< 50 ms` p95; under post-restart WSL CPU contention (~3× slower bare JS loop), p95 exceeded 50 ms. Real public-deployment latency (adding Hyperdrive/Neon RTT and upstream LLM latency) remains unverified until deployed.
+Under unthrottled single-core conditions, isolate overhead stays well under `< 50 ms` p95; under post-restart WSL CPU contention (~3× slower bare JS loop), p95 exceeded 50 ms. Public-edge G2 load testing (50 concurrent streams) has **not** been executed against production in order to preserve free-tier daily quotas; the verified single-request live Groq latency on `ORD-1002` was `3,497 ms` (including upstream LLM inference).
 
 ## M7 Observability, Tracing, Metrics & Spend Visibility (`0006` + `0007`)
 
@@ -127,7 +155,12 @@ flowchart LR
 
 - **Zero direct provider coupling:** depends only on `@tomato-ai/contracts` and `hono`; `TomatoGatewayClient` rejects `api.groq.com` and `api.cloudflare.com`.
 - **Deterministic authority:** exact integer-paise math, `validateRequestedItemIds()` (rejects empty/duplicate/unknown/mixed IDs), `shipping_paise` included only on full refunds, `DraftIdempotencyConflictError` (`409 idempotency_key_conflict`) if an `idempotency_key` is reused with different order/resolution/amount/policy, UTC default clock (`new Date().toISOString()`).
-- **Approval & persistence limitations:** drafts live in isolate/process memory only (ephemeral across Worker PoPs/restarts), `reviewer` names are client-supplied, approvals are simulated (`simulated: true`), no real financial transactions occur, and revoked gateway keys are not independently revalidated on local draft reads/approvals.
+- **Approval, persistence & scope limitations (important):**
+  - Drafts and tickets are stored in isolate-local in-memory storage; persistence across Worker restarts or isolate changes is **not** guaranteed.
+  - Approval is simulated (`simulated_only: true`) with no real payment integration — do **not** treat this reference app as a production financial processing system.
+  - Reviewer identity (`reviewer`) is client-supplied (not a production SSO/IdP implementation), and revoked gateway keys are not independently revalidated on local draft reads/approvals.
+  - Cloudflare Workers AI is configured (`CLOSED`), while the demonstrated live production inference (`ORD-1002`) ran on Groq (`openai/gpt-oss-20b`).
+  - `/v1/models`, `/v1/embeddings`, Hindi/Devanagari PII handling, shadow traffic, and MCP remain unimplemented.
 
 ## Preserved M1–M7.1 Notes
 - M6/M6.1: `MAX_EVAL_CASES_PER_DATASET = 50` enforced under `FOR UPDATE`; failed runs finalize with `completed_at` and preserved partial results; `prompt_versions` immutability enforced by both minimal grants (`42501`) and trigger `trg_prompt_versions_immutable` (`55000`).

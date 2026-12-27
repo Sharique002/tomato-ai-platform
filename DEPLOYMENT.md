@@ -2,7 +2,23 @@
 
 This guide covers the **selected primary platform (Cloudflare-first)**, the **secondary verified runtime target (Vercel Node.js Functions)**, and **Neon Free PostgreSQL + `pgvector`**.
 
-> **Current live status:** No cloud CLI (`wrangler`, `vercel`, `neonctl`, `gh`) is authenticated in the local workspace and no provider secrets exist locally. Deployments below are **dry-run/bundle verified only** — not live public URLs until you sign in and upload secrets.
+> **Current live status (Verified December 27, 2026):** **Option A (Cloudflare Workers Free + Cloudflare Hyperdrive + Neon PostgreSQL Singapore)** is **live in production** at commit `76620b56bd305dada30e817732728fbb10ea5405` (CI Run `#21` / [52122669915](https://github.com/Sharique002/tomato-ai-platform/actions/runs/52122669915) — `SUCCESS`). **Option B (Vercel Node.js Functions)** remains implemented and bundle-verified as a secondary target (not deployed).
+
+## Live Production Environment (December 27, 2026)
+
+| Service | Live URL / Binding | Infrastructure & Role | Verification |
+|---|---|---|---|
+| **Tomato AI Gateway** | https://tomato-ai-gateway.tomato-ai-gateway.workers.dev/ | Cloudflare Workers Free, Hyperdrive binding `HYPERDRIVE` | `/` HTTP `200`, `/health` HTTP `200`, `databaseConfigured: true`, Groq & Workers AI configured (`CLOSED`), `/api/eval/providers` returned both |
+| **Refund-Resolution Agent** | https://tomato-refund-agent.tomato-ai-gateway.workers.dev/ | Cloudflare Workers Free, Service Binding `TOMATO_GATEWAY` | `/` HTTP `200`, `/health` HTTP `200` ([/health](https://tomato-refund-agent.tomato-ai-gateway.workers.dev/health)), `simulated_only: true`, `direct_provider_access: false` |
+| **Database** | Private via `HYPERDRIVE` binding | Neon PostgreSQL (Singapore), restricted app role `tomato_app`, remote `pgvector 0.8.7` | Connected (`databaseConfigured: true`); local PG16 lab remains `pgvector 1.0.0` |
+
+### Verified End-to-End Live Workflow (December 27, 2026)
+- Manual production test (separate from GitHub Actions CI mocked unit tests): `ORD-1002` (Ceramic Mug Set — damaged item, cracked handle) → deterministic `eligible`, `INR 850`, `POL-REFUND-DMG-14` → live inference via **Groq** (`openai/gpt-oss-20b`, gateway latency `3,497 ms`, JSON Schema valid, `0` repair attempts) → `10` workflow stages completed → simulated draft created and approved by `demo-human-reviewer`.
+- Approval is **simulated** (`simulated_only: true`); no real financial transaction occurred.
+
+### Cost & Limitations Notice
+- Uses selected free-tier services; no paid upgrades were intentionally provisioned (strict ₹0 design objective — not an independently audited zero invoice).
+- Drafts/tickets live in isolate-local memory (not guaranteed across Worker restarts/isolates); reviewer identity is client-supplied (no production SSO); Cloudflare Workers AI is configured (`CLOSED`) while demonstrated live inference used Groq only; `/v1/models`, `/v1/embeddings`, Hindi/Devanagari PII, shadow traffic, and MCP remain unimplemented.
 
 ---
 
@@ -47,7 +63,9 @@ This guide covers the **selected primary platform (Cloudflare-first)**, the **se
 
 ---
 
-## 3. Option A — Cloudflare Workers Deployment (Primary)
+## 3. Option A — Cloudflare Workers Deployment (Primary — Currently Live)
+
+Production is already deployed (commit `76620b56bd305dada30e817732728fbb10ea5405`, using Hyperdrive binding `HYPERDRIVE` in [apps/gateway/wrangler.toml](apps/gateway/wrangler.toml) and Service Binding `TOMATO_GATEWAY` in [apps/refund-agent/wrangler.toml](apps/refund-agent/wrangler.toml)). Use the commands below to reproduce or redeploy:
 
 ```bash
 # Authenticate Wrangler (interactive OAuth)
@@ -56,7 +74,7 @@ npx wrangler login
 # Create Hyperdrive pointing to tomato_app (NEVER neondb_owner)
 npx wrangler hyperdrive create tomato-ai-prod \
   --connection-string="postgresql://tomato_app:<TOMATO_APP_DB_PASSWORD>@<UNPOOLED_HOST>/neondb?sslmode=require"
-# Uncomment [[env.production.hyperdrive]] in apps/gateway/wrangler.toml and paste the ID.
+# Set the returned Hyperdrive ID in [[env.production.hyperdrive]] in apps/gateway/wrangler.toml.
 
 # Deploy Gateway (ENABLE_EVAL_ENDPOINTS="true" in [env.production])
 cd apps/gateway
@@ -66,9 +84,9 @@ npx wrangler secret put CLOUDFLARE_API_TOKEN --env production
 npx wrangler secret put TOMATO_ADMIN_API_KEY --env production   # optional; never reuse tmt_*
 npx wrangler deploy --env production
 
-# Deploy Refund-Resolution Reference Agent (pure Web-standard Worker, zero provider keys)
+# Deploy Refund-Resolution Reference Agent (Service Binding TOMATO_GATEWAY + zero provider keys)
 cd ../refund-agent
-npx wrangler deploy --env production --var GATEWAY_BASE_URL:https://<YOUR_GATEWAY_URL>
+npx wrangler deploy --env production --var GATEWAY_BASE_URL:https://tomato-ai-gateway.tomato-ai-gateway.workers.dev
 ```
 
 ### Cloudflare Free-Plan Limits
@@ -89,7 +107,7 @@ Import the GitHub repo into Vercel as **two projects**:
 1. **Gateway project:** Root Directory `apps/gateway` (leave "Include files outside root directory" enabled so `@tomato-ai/*` workspaces resolve).
    - Environment Variables (Production): `ENVIRONMENT=production`, `ENABLE_EVAL_ENDPOINTS=true`, `EVAL_TEAM_RPM_LIMIT=30`, `ENFORCE_INR_BUDGET=false`, `SEMANTIC_CACHE_ENABLED=true`, `SEMANTIC_CACHE_SIMILARITY_THRESHOLD=0.92`, `SEMANTIC_CACHE_TTL_SECONDS=300`, `ENABLE_LIVE_EVAL_RUNS=false`, `DATABASE_URL=<NEON_POOLED_TOMATO_APP_URL>?sslmode=require`, `GROQ_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, optional `TOMATO_ADMIN_API_KEY`.
 2. **Refund-Agent project:** Root Directory `apps/refund-agent`.
-   - Environment Variables (Production): `GATEWAY_BASE_URL=https://<YOUR_GATEWAY_URL>`, `ALLOW_HTTP_GATEWAY=false`.
+   - Environment Variables (Production): `GATEWAY_BASE_URL=https://<YOUR_VERCEL_GATEWAY_URL>`, `ALLOW_HTTP_GATEWAY=false`.
 
 Local Vercel dev: `npx vercel dev` inside `apps/gateway` or `apps/refund-agent` (after `vercel login`).
 
@@ -101,32 +119,32 @@ Local Vercel dev: `npx vercel dev` inside `apps/gateway` or `apps/refund-agent` 
 
 ## 5. Post-Deploy Public Verification Checklist
 
-Run minimal checks (conserve Groq & Workers AI free daily quotas):
+Manual smoke checks run against production on December 27, 2026 confirmed `/health`, `/`, `databaseConfigured: true`, `/api/eval/providers`, both breakers `CLOSED`, Refund Agent health/UI, and `ORD-1002` end-to-end Groq inference. To re-verify safely (minimal requests to conserve Groq & Workers AI free daily quotas):
 ```bash
 # Gateway health & evaluator contracts
-curl -sS https://<GATEWAY_URL>/health
-curl -sS https://<GATEWAY_URL>/api/eval/providers
+curl -sS https://tomato-ai-gateway.tomato-ai-gateway.workers.dev/health
+curl -sS https://tomato-ai-gateway.tomato-ai-gateway.workers.dev/api/eval/providers
 # -> {"providers":["groq","cloudflare-workers-ai"]}
 
-KEY=$(curl -sS -X POST https://<GATEWAY_URL>/api/eval/team \
+KEY=$(curl -sS -X POST https://tomato-ai-gateway.tomato-ai-gateway.workers.dev/api/eval/team \
   -H "Content-Type: application/json" \
   -d '{"rpm":60,"budget_inr":100,"blocked_topics":["politics"]}' | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.api_key)")
 
-curl -sS -X POST https://<GATEWAY_URL>/v1/chat/completions \
+curl -sS -X POST https://tomato-ai-gateway.tomato-ai-gateway.workers.dev/v1/chat/completions \
   -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -H "X-Tomato-Chaos: fail-provider=groq" \
   -d '{"model":"auto","stream":false,"messages":[{"role":"user","content":"Explain the refund policy."}]}'
 
 # Reverse chaos direction (confirm groq fallback)
-curl -sS -X POST https://<GATEWAY_URL>/v1/chat/completions \
+curl -sS -X POST https://tomato-ai-gateway.tomato-ai-gateway.workers.dev/v1/chat/completions \
   -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -H "X-Tomato-Chaos: fail-provider=cloudflare-workers-ai" \
   -d '{"model":"auto","stream":false,"messages":[{"role":"user","content":"Say ok."}]}'
 
 # Refund agent health & UI
-curl -sS https://<REFUND_AGENT_URL>/health
+curl -sS https://tomato-refund-agent.tomato-ai-gateway.workers.dev/health
 ```
-Then open `https://<GATEWAY_URL>/dashboard` and `https://<REFUND_AGENT_URL>/` in an **incognito browser** (zero console errors, no localhost URLs, no exposed secrets).
+Then open `https://tomato-ai-gateway.tomato-ai-gateway.workers.dev/dashboard` and `https://tomato-refund-agent.tomato-ai-gateway.workers.dev/` in an **incognito browser** (zero console errors, no localhost URLs, no exposed secrets).
 
 ---
 
